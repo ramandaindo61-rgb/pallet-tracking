@@ -78,6 +78,7 @@ async function dbBatch(statements) {
   return data.results.slice(0, -1).map(parseTursoResult);
 }
 
+// Timestamp database disimpan sebagai waktu lokal WIB (UTC+7), format SQLite DATETIME.
 async function dbExecute(sql, args = []) {
   const [res] = await dbBatch([{ sql, args }]);
   return res;
@@ -113,6 +114,10 @@ async function ensureDB() {
       to_pallet TEXT,
       details TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS system_migrations (
+      migration_key TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
     )`
   ]);
 
@@ -123,9 +128,23 @@ async function ensureDB() {
     await dbExecute("UPDATE items SET created_at = COALESCE(updated_at, CURRENT_TIMESTAMP) WHERE created_at IS NULL");
   }
 
+  // Migrasi satu kali: timestamp lama yang dibuat dengan CURRENT_TIMESTAMP (UTC)
+  // digeser +7 jam agar tersimpan sebagai waktu lokal WIB. Tabel migrasi mencegah
+  // data bergeser berulang pada setiap startup. Backup database sebelum deploy.
+  const timeMigration = await dbExecute("SELECT migration_key FROM system_migrations WHERE migration_key = 'timestamps_utc_to_wib_v1'");
+  if (timeMigration.rows.length === 0) {
+    await dbBatch([
+      "UPDATE pallets SET created_at = datetime(created_at, '+7 hours') WHERE created_at IS NOT NULL",
+      "UPDATE items SET created_at = datetime(created_at, '+7 hours') WHERE created_at IS NOT NULL",
+      "UPDATE items SET updated_at = datetime(updated_at, '+7 hours') WHERE updated_at IS NOT NULL",
+      "UPDATE audit_logs SET created_at = datetime(created_at, '+7 hours') WHERE created_at IS NOT NULL",
+      "INSERT INTO system_migrations (migration_key, applied_at) VALUES ('timestamps_utc_to_wib_v1', datetime('now', '+7 hours'))"
+    ]);
+  }
+
   const existing = await dbExecute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (existing.rows.length === 0) {
-    await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", ['PLT-0001']);
+    await dbExecute("INSERT OR IGNORE INTO pallets (id, status, created_at) VALUES (?, 'ACTIVE', datetime('now', '+7 hours'))", ['PLT-0001']);
   }
   dbInitialized = true;
 }
@@ -152,21 +171,21 @@ app.get('/api/dashboard', async (req, res) => {
        GROUP BY p.id
        ORDER BY p.id DESC`,
       `SELECT id, sfc, pallet_id, borrowed_by, updated_at,
-              CAST((julianday('now') - julianday(updated_at)) AS INTEGER) as days_borrowed
+              CAST((julianday('now', '+7 hours') - julianday(updated_at)) AS INTEGER) as days_borrowed
        FROM items WHERE status = 'BORROWED' ORDER BY updated_at DESC`,
       `SELECT date(created_at) as day, COUNT(*) as total
-       FROM items WHERE created_at >= date('now', '-6 days')
+       FROM items WHERE created_at >= date('now', '+7 hours', '-6 days')
        GROUP BY date(created_at) ORDER BY day ASC`,
       `SELECT id, sfc, pallet_id, borrowed_by, updated_at,
-              CAST((julianday('now') - julianday(updated_at)) AS INTEGER) as days_borrowed
+              CAST((julianday('now', '+7 hours') - julianday(updated_at)) AS INTEGER) as days_borrowed
        FROM items WHERE status = 'BORROWED'
-       AND julianday('now') - julianday(updated_at) > 3 ORDER BY updated_at ASC`
+       AND julianday('now', '+7 hours') - julianday(updated_at) > 3 ORDER BY updated_at ASC`
     ]);
 
     let activePallet = palletsRes.rows.find(p => p.status === 'ACTIVE');
     if (!activePallet) {
       const nextId = await getNextPalletId();
-      await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
+      await dbExecute("INSERT OR IGNORE INTO pallets (id, status, created_at) VALUES (?, 'ACTIVE', datetime('now', '+7 hours'))", [nextId]);
       const newRes = await dbExecute("SELECT id, status, created_at, 0 as active_count, 0 as borrowed_count FROM pallets WHERE id = ?", [nextId]);
       activePallet = newRes.rows[0];
       palletsRes.rows.unshift(activePallet);
@@ -196,7 +215,7 @@ app.post('/api/pallets/new', async (req, res) => {
     }
 
     const nextId = await getNextPalletId();
-    await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
+    await dbExecute("INSERT OR IGNORE INTO pallets (id, status, created_at) VALUES (?, 'ACTIVE', datetime('now', '+7 hours'))", [nextId]);
 
     res.json({ message: `Palet baru ${nextId} berhasil dibuat`, palletId: nextId });
   } catch (err) {
@@ -216,7 +235,7 @@ app.post('/api/items', async (req, res) => {
     const targetPallet = String(palletId || 'PLT-0001').trim().toUpperCase();
 
     // Pastikan palletId induk selalu ada di tabel pallets
-    await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", [targetPallet]);
+    await dbExecute("INSERT OR IGNORE INTO pallets (id, status, created_at) VALUES (?, 'ACTIVE', datetime('now', '+7 hours'))", [targetPallet]);
 
     const uniqueSfcs = [...new Set(sfcs.map(s => String(s).trim().toUpperCase()).filter(Boolean))];
     if (uniqueSfcs.length === 0) {
@@ -232,12 +251,12 @@ app.post('/api/items', async (req, res) => {
 
     if (toInsert.length > 0) {
       const statements = toInsert.map(sfc => ({
-        sql: "INSERT INTO items (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
+        sql: "INSERT INTO items (sfc, pallet_id, status, created_at, updated_at) VALUES (?, ?, 'IN_PALLET', datetime('now', '+7 hours'), datetime('now', '+7 hours'))",
         args: [sfc, targetPallet]
       }));
       await dbBatch(statements);
       await dbBatch(toInsert.map(sfc => ({
-        sql: "INSERT INTO audit_logs (action, sfc, to_pallet, details) VALUES ('INPUT', ?, ?, 'SFC ditambahkan ke palet')",
+        sql: "INSERT INTO audit_logs (action, sfc, to_pallet, details, created_at) VALUES ('INPUT', ?, ?, 'SFC ditambahkan ke palet', datetime('now', '+7 hours'))",
         args: [sfc, targetPallet]
       })));
     }
@@ -273,7 +292,7 @@ app.delete('/api/items/:sfc', async (req, res) => {
     if (itemRes.rows.length === 0) return res.status(404).json({ error: 'SFC tidak ditemukan' });
 
     const palletId = itemRes.rows[0].pallet_id;
-    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, details) VALUES ('DELETE', ?, ?, 'SFC dihapus dari sistem')", [sfc, palletId]);
+    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, details, created_at) VALUES ('DELETE', ?, ?, 'SFC dihapus dari sistem', datetime('now', '+7 hours'))", [sfc, palletId]);
     await dbExecute("DELETE FROM items WHERE sfc = ?", [sfc]);
 
     const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
@@ -300,8 +319,8 @@ app.put('/api/items/:sfc', async (req, res) => {
       const duplicate = await dbExecute('SELECT id FROM items WHERE sfc = ?', [newSfc]);
       if (duplicate.rows.length) return res.status(409).json({ error: 'Nomor SFC baru sudah digunakan' });
     }
-    await dbExecute('UPDATE items SET sfc = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?', [newSfc, oldSfc]);
-    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details) VALUES ('EDIT_SFC', ?, ?, ?, ?)", [newSfc, current.rows[0].pallet_id, current.rows[0].pallet_id, `SFC ${oldSfc} dikoreksi menjadi ${newSfc}`]);
+    await dbExecute("UPDATE items SET sfc = ?, updated_at = datetime('now', '+7 hours') WHERE sfc = ?", [newSfc, oldSfc]);
+    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details, created_at) VALUES ('EDIT_SFC', ?, ?, ?, ?, datetime('now', '+7 hours'))", [newSfc, current.rows[0].pallet_id, current.rows[0].pallet_id, `SFC ${oldSfc} dikoreksi menjadi ${newSfc}`]);
     res.json({ message: `SFC berhasil dikoreksi menjadi ${newSfc}` });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -325,9 +344,9 @@ app.post('/api/items/transfer', async (req, res) => {
       if (item.rows[0].pallet_id === target) continue;
       if (availableSlots <= 0) continue;
       const from = item.rows[0].pallet_id;
-      await dbExecute('UPDATE items SET pallet_id = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?', [target, sfc]);
+      await dbExecute("UPDATE items SET pallet_id = ?, updated_at = datetime('now', '+7 hours') WHERE sfc = ?", [target, sfc]);
       availableSlots -= 1;
-      await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details) VALUES ('TRANSFER', ?, ?, ?, 'SFC dipindahkan antar palet')", [sfc, from, target]);
+      await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details, created_at) VALUES ('TRANSFER', ?, ?, ?, 'SFC dipindahkan antar palet', datetime('now', '+7 hours'))", [sfc, from, target]);
       moved.push(sfc);
       const count = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [from]);
       if (Number(count.rows[0].cnt) < 120) await dbExecute("UPDATE pallets SET status = 'SHORTAGE' WHERE id = ? AND status = 'FULL'", [from]);
@@ -390,8 +409,8 @@ app.post('/api/borrow', async (req, res) => {
       return res.status(400).json({ error: `SFC ini sedang dipinjam oleh ${check.rows[0].borrowed_by}` });
     }
 
-    await dbExecute("UPDATE items SET status = 'BORROWED', borrowed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [String(division).trim(), cleanSfc]);
-    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, details) VALUES ('BORROW', ?, ?, ?)", [cleanSfc, check.rows[0].pallet_id, `Dipinjam oleh ${String(division).trim()}`]);
+    await dbExecute("UPDATE items SET status = 'BORROWED', borrowed_by = ?, updated_at = datetime('now', '+7 hours') WHERE sfc = ?", [String(division).trim(), cleanSfc]);
+    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, details, created_at) VALUES ('BORROW', ?, ?, ?, datetime('now', '+7 hours'))", [cleanSfc, check.rows[0].pallet_id, `Dipinjam oleh ${String(division).trim()}`]);
 
     res.json({ message: `SFC ${cleanSfc} dicatat dipinjam oleh ${division}` });
   } catch (err) {
@@ -405,8 +424,8 @@ app.post('/api/return', async (req, res) => {
   try {
     await ensureDB();
     const item = await dbExecute('SELECT pallet_id FROM items WHERE sfc = ?', [String(sfc).trim().toUpperCase()]);
-    await dbExecute("UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [String(sfc).trim().toUpperCase()]);
-    if (item.rows.length) await dbExecute("INSERT INTO audit_logs (action, sfc, to_pallet, details) VALUES ('RETURN', ?, ?, 'Baterai dikembalikan')", [String(sfc).trim().toUpperCase(), item.rows[0].pallet_id]);
+    await dbExecute("UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = datetime('now', '+7 hours') WHERE sfc = ?", [String(sfc).trim().toUpperCase()]);
+    if (item.rows.length) await dbExecute("INSERT INTO audit_logs (action, sfc, to_pallet, details, created_at) VALUES ('RETURN', ?, ?, 'Baterai dikembalikan', datetime('now', '+7 hours'))", [String(sfc).trim().toUpperCase(), item.rows[0].pallet_id]);
     res.json({ message: `SFC ${sfc} telah dikembalikan ke palet asalnya` });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -516,7 +535,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
         <div class="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center font-bold text-lg shadow-inner">🔋</div>
         <div>
           <h1 class="font-bold text-lg tracking-tight leading-none">Smart Pallet Tracking</h1>
-          <span class="text-xs text-slate-400">Battery Srap Room Management System #TEAMGACOR</span>
+          <span class="text-xs text-slate-400">Battery Warehouse Management System</span>
         </div>
       </div>
 
