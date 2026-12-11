@@ -1,21 +1,28 @@
-require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const { createClient } = require('@libsql/client');
+const { createClient } = require('@libsql/client/web');
 const ExcelJS = require('exceljs');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Koneksi Turso Database
-const db = createClient({
-  url: process.env.TURSO_DATABASE_URL || 'file:local.db',
-  authToken: process.env.TURSO_AUTH_TOKEN,
-});
+// Koneksi Turso Database (Mode Web/HTTP agar 100% stabil di Vercel Serverless)
+function getDB() {
+  const url = process.env.TURSO_DATABASE_URL;
+  if (!url) {
+    throw new Error("Environment variable TURSO_DATABASE_URL belum diatur di Vercel.");
+  }
+  return createClient({
+    url: url.replace('libsql://', 'https://'),
+    authToken: process.env.TURSO_AUTH_TOKEN,
+  });
+}
 
-// Inisialisasi Tabel Database
-async function initDB() {
+let dbInitialized = false;
+async function ensureDB() {
+  if (dbInitialized) return;
+  const db = getDB();
   await db.execute(`
     CREATE TABLE IF NOT EXISTS pallets (
       id TEXT PRIMARY KEY,
@@ -31,8 +38,7 @@ async function initDB() {
       pallet_id TEXT NOT NULL,
       status TEXT DEFAULT 'IN_PALLET',
       borrowed_by TEXT,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (pallet_id) REFERENCES pallets(id) ON DELETE CASCADE
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
 
@@ -43,14 +49,13 @@ async function initDB() {
       args: ['PLT-0001'],
     });
   }
+  dbInitialized = true;
 }
 
-initDB().catch(console.error);
-
-async function getNextPalletId() {
+async function getNextPalletId(db) {
   const res = await db.execute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (res.rows.length === 0) return 'PLT-0001';
-  const lastId = res.rows[0].id;
+  const lastId = String(res.rows[0].id);
   const num = parseInt(lastId.replace('PLT-', ''), 10) + 1;
   return `PLT-${String(num).padStart(4, '0')}`;
 }
@@ -58,7 +63,8 @@ async function getNextPalletId() {
 // 1. Get Dashboard Data
 app.get('/api/dashboard', async (req, res) => {
   try {
-    await initDB();
+    await ensureDB();
+    const db = getDB();
     const palletsRes = await db.execute(`
       SELECT p.id, p.status, p.created_at,
              COUNT(CASE WHEN i.status = 'IN_PALLET' THEN 1 END) as active_count,
@@ -78,7 +84,7 @@ app.get('/api/dashboard', async (req, res) => {
 
     let activePallet = palletsRes.rows.find(p => p.status === 'ACTIVE');
     if (!activePallet) {
-      const nextId = await getNextPalletId();
+      const nextId = await getNextPalletId(db);
       await db.execute({ sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", args: [nextId] });
       return res.redirect('/api/dashboard');
     }
@@ -96,6 +102,8 @@ app.get('/api/dashboard', async (req, res) => {
 // 2. Tutup Palet Aktif & Buat Baru
 app.post('/api/pallets/new', async (req, res) => {
   try {
+    await ensureDB();
+    const db = getDB();
     const currentRes = await db.execute("SELECT id FROM pallets WHERE status = 'ACTIVE'");
     for (const row of currentRes.rows) {
       const countRes = await db.execute({
@@ -109,7 +117,7 @@ app.post('/api/pallets/new', async (req, res) => {
       });
     }
 
-    const nextId = await getNextPalletId();
+    const nextId = await getNextPalletId(db);
     await db.execute({
       sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')",
       args: [nextId]
@@ -129,11 +137,13 @@ app.post('/api/items', async (req, res) => {
   }
 
   try {
+    await ensureDB();
+    const db = getDB();
     let added = 0;
     let duplicates = [];
 
     for (let rawSfc of sfcs) {
-      const sfc = rawSfc.trim().toUpperCase();
+      const sfc = String(rawSfc).trim().toUpperCase();
       if (!sfc) continue;
 
       try {
@@ -167,6 +177,8 @@ app.post('/api/items', async (req, res) => {
 // 4. Get Detail Isi Palet
 app.get('/api/pallets/:id', async (req, res) => {
   try {
+    await ensureDB();
+    const db = getDB();
     const itemsRes = await db.execute({
       sql: "SELECT * FROM items WHERE pallet_id = ? ORDER BY id DESC",
       args: [req.params.id]
@@ -180,6 +192,8 @@ app.get('/api/pallets/:id', async (req, res) => {
 // 5. Hapus Satu SFC dari Palet
 app.delete('/api/items/:sfc', async (req, res) => {
   try {
+    await ensureDB();
+    const db = getDB();
     const sfc = req.params.sfc.toUpperCase();
     const itemRes = await db.execute({ sql: "SELECT pallet_id FROM items WHERE sfc = ?", args: [sfc] });
     if (itemRes.rows.length === 0) return res.status(404).json({ error: 'SFC tidak ditemukan' });
@@ -207,6 +221,8 @@ app.delete('/api/items/:sfc', async (req, res) => {
 // 6. Hapus Palet Permanen
 app.delete('/api/pallets/:id', async (req, res) => {
   try {
+    await ensureDB();
+    const db = getDB();
     const palletId = req.params.id;
     await db.execute({ sql: "DELETE FROM items WHERE pallet_id = ?", args: [palletId] });
     await db.execute({ sql: "DELETE FROM pallets WHERE id = ?", args: [palletId] });
@@ -220,7 +236,9 @@ app.delete('/api/pallets/:id', async (req, res) => {
 app.post('/api/borrow', async (req, res) => {
   const { sfc, division } = req.body;
   try {
-    const cleanSfc = sfc.trim().toUpperCase();
+    await ensureDB();
+    const db = getDB();
+    const cleanSfc = String(sfc).trim().toUpperCase();
     const check = await db.execute({ sql: "SELECT * FROM items WHERE sfc = ?", args: [cleanSfc] });
     if (check.rows.length === 0) {
       return res.status(404).json({ error: 'Nomor SFC tidak terdaftar di palet mana pun!' });
@@ -231,7 +249,7 @@ app.post('/api/borrow', async (req, res) => {
 
     await db.execute({
       sql: "UPDATE items SET status = 'BORROWED', borrowed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?",
-      args: [division.trim(), cleanSfc]
+      args: [String(division).trim(), cleanSfc]
     });
 
     res.json({ message: `SFC ${cleanSfc} dicatat dipinjam oleh ${division}` });
@@ -244,6 +262,8 @@ app.post('/api/borrow', async (req, res) => {
 app.post('/api/return', async (req, res) => {
   const { sfc } = req.body;
   try {
+    await ensureDB();
+    const db = getDB();
     await db.execute({
       sql: "UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?",
       args: [sfc]
@@ -257,6 +277,8 @@ app.post('/api/return', async (req, res) => {
 // 9. Pencarian Global SFC
 app.get('/api/search/:sfc', async (req, res) => {
   try {
+    await ensureDB();
+    const db = getDB();
     const query = `%${req.params.sfc.trim().toUpperCase()}%`;
     const result = await db.execute({
       sql: "SELECT * FROM items WHERE sfc LIKE ? LIMIT 20",
@@ -271,6 +293,8 @@ app.get('/api/search/:sfc', async (req, res) => {
 // 10. Export Excel Per Palet atau Semua Palet
 app.get('/api/export/:palletId', async (req, res) => {
   try {
+    await ensureDB();
+    const db = getDB();
     const { palletId } = req.params;
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet(palletId === 'ALL' ? 'Semua Palet' : palletId);
@@ -316,7 +340,7 @@ app.get('/api/export/:palletId', async (req, res) => {
   }
 });
 
-// 11. Render Langsung Halaman Web (Barcode Generator Mandiri Tanpa CDN)
+// 11. Render Langsung Halaman Web
 const htmlPage = `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -402,7 +426,6 @@ const htmlPage = `<!DOCTYPE html>
             <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition">Input SFC</button>
           </form>
 
-          <!-- Area Barcode Mandiri -->
           <div id="print-area" class="bg-white border-2 border-dashed border-slate-300 rounded-2xl p-6 flex flex-col items-center justify-center">
             <span class="text-xs font-bold tracking-widest text-slate-400 uppercase mb-3">LABEL BARCODE PALET</span>
             <div id="pallet-barcode-box" class="flex flex-col items-center justify-center min-h-[90px]"></div>
@@ -558,7 +581,6 @@ const htmlPage = `<!DOCTYPE html>
   <script>
     let currentActivePalletId = 'PLT-0001';
 
-    // Generator Barcode Code 128 Mandiri (100% Jalan Tanpa Internet/CDN)
     const CODE128_PATTERNS = [
       "11011001100","11001101100","11001100110","10010011000","10010001100","10001001100","10011001000","10011000100","10001100100","11001001000",
       "11001000100","11000100100","10110011100","10011011100","10011001110","10111001100","10011101100","10011100110","11001110010","11001011100",
@@ -578,7 +600,7 @@ const htmlPage = `<!DOCTYPE html>
       if (!container) return;
 
       const str = String(text || 'PLT-0001');
-      let codes = [104]; // Start Code B
+      let codes = [104];
       let checksum = 104;
 
       for (let i = 0; i < str.length; i++) {
@@ -589,7 +611,7 @@ const htmlPage = `<!DOCTYPE html>
         }
       }
       codes.push(checksum % 103);
-      codes.push(106); // Stop
+      codes.push(106);
 
       let binary = '';
       codes.forEach(c => { binary += CODE128_PATTERNS[c] || ''; });
@@ -603,17 +625,16 @@ const htmlPage = `<!DOCTYPE html>
       for (let i = 0; i < binary.length; i++) {
         if (binary[i] === '1') {
           const x = ((i + quietZone) * barWidth).toFixed(2);
-          rects += `<rect x="${x}" y="4" width="${barWidth}" height="${barHeight}" fill="#0f172a"/>`;
+          rects += '<rect x="' + x + '" y="4" width="' + barWidth + '" height="' + barHeight + '" fill="#0f172a"/>';
         }
       }
 
-      container.innerHTML = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="${svgWidth}" height="${svgHeight}" viewBox="0 0 ${svgWidth} ${svgHeight}" class="max-w-full h-auto bg-white rounded">
-          <rect width="100%" height="100%" fill="#ffffff"/>
-          ${rects}
-          <text x="50%" y="${barHeight + 21}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700" fill="#0f172a">${str}</text>
-        </svg>
-      `;
+      container.innerHTML =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="' + svgWidth + '" height="' + svgHeight + '" viewBox="0 0 ' + svgWidth + ' ' + svgHeight + '" class="max-w-full h-auto bg-white rounded">' +
+          '<rect width="100%" height="100%" fill="#ffffff"/>' +
+          rects +
+          '<text x="50%" y="' + (barHeight + 21) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700" fill="#0f172a">' + str + '</text>' +
+        '</svg>';
     }
 
     function showToast(message, type = 'success') {
@@ -638,12 +659,16 @@ const htmlPage = `<!DOCTYPE html>
     }
 
     async function loadDashboard() {
-      // Langsung gambar barcode default sebelum fetch selesai agar tidak pernah kosong
       renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
 
       try {
         const res = await fetch('/api/dashboard');
         const data = await res.json();
+
+        if (!res.ok) {
+          showToast(data.error || 'Gagal memuat database', 'error');
+          return;
+        }
 
         if (!data || !data.activePallet) return;
 
@@ -658,7 +683,6 @@ const htmlPage = `<!DOCTYPE html>
         const percent = Math.min(100, Math.round((activeCount / 120) * 100));
         document.getElementById('capacity-bar').style.width = percent + '%';
 
-        // Gambar ulang barcode sesuai ID aktif dari database
         renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
 
         let totalItems = 0;
@@ -722,6 +746,7 @@ const htmlPage = `<!DOCTYPE html>
         body: JSON.stringify({ sfcs: [sfc], palletId: currentActivePalletId })
       });
       const result = await res.json();
+      if (!res.ok) return showToast(result.error, 'error');
       if (result.added > 0) {
         showToast('Berhasil menambahkan ' + sfc);
       } else {
@@ -752,6 +777,7 @@ const htmlPage = `<!DOCTYPE html>
         body: JSON.stringify({ sfcs: lines, palletId: currentActivePalletId })
       });
       const result = await res.json();
+      if (!res.ok) return showToast(result.error, 'error');
       showToast(result.added + ' SFC masuk. ' + result.duplicates.length + ' duplikat dilewati.');
       textarea.value = '';
       loadDashboard();
@@ -761,6 +787,7 @@ const htmlPage = `<!DOCTYPE html>
       if (!confirm('Tutup palet saat ini dan buat ID palet baru?')) return;
       const res = await fetch('/api/pallets/new', { method: 'POST' });
       const data = await res.json();
+      if (!res.ok) return showToast(data.error, 'error');
       showToast(data.message);
       loadDashboard();
     }
@@ -881,7 +908,6 @@ const htmlPage = `<!DOCTYPE html>
         ).join('');
     }
 
-    // Langsung render saat halaman dimuat
     renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
     window.addEventListener('DOMContentLoaded', loadDashboard);
   </script>
