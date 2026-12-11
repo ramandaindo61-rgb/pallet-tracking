@@ -340,7 +340,7 @@ app.get('/api/export/:palletId', async (req, res) => {
   }
 });
 
-// 11. Render Langsung Halaman Web (Tanpa Tanda Petik Bermasalah di JS)
+// 11. Render Langsung Halaman Web (Tanpa Regex Literal Sama Sekali)
 const htmlPage = String.raw`<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -768,9 +768,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
 
     async function handleBulkSubmit() {
       const textarea = document.getElementById('bulk-sfc-text');
-      const lines = textarea.value.split(/
-?
-/).map(l => l.trim()).filter(Boolean);
+      const lines = textarea.value.split(String.fromCharCode(10)).map(l => l.trim()).filter(Boolean);
       if (lines.length === 0) return showToast('Daftar SFC masih kosong!', 'error');
 
       const res = await fetch('/api/items', {
