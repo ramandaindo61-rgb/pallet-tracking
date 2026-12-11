@@ -5,17 +5,18 @@ const ExcelJS = require('exceljs');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 // Koneksi Turso Database (Mode Web/HTTP)
 function getDB() {
-  const url = process.env.TURSO_DATABASE_URL;
+  const url = (process.env.TURSO_DATABASE_URL || '').trim();
+  const authToken = (process.env.TURSO_AUTH_TOKEN || '').trim();
   if (!url) {
     throw new Error("Environment variable TURSO_DATABASE_URL belum diatur di Vercel.");
   }
   return createClient({
-    url: url.replace('libsql://', 'https://'),
-    authToken: process.env.TURSO_AUTH_TOKEN,
+    url: url.replace(/^libsql:\/\//, 'https://'),
+    authToken: authToken || undefined,
   });
 }
 
@@ -42,7 +43,7 @@ async function ensureDB() {
     )
   `);
 
-  const existing = await db.execute("SELECT * FROM pallets ORDER BY id DESC LIMIT 1");
+  const existing = await db.execute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (existing.rows.length === 0) {
     await db.execute({
       sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')",
@@ -86,7 +87,12 @@ app.get('/api/dashboard', async (req, res) => {
     if (!activePallet) {
       const nextId = await getNextPalletId(db);
       await db.execute({ sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", args: [nextId] });
-      return res.redirect('/api/dashboard');
+      const newRes = await db.execute({
+        sql: "SELECT id, status, created_at, 0 as active_count, 0 as borrowed_count FROM pallets WHERE id = ?",
+        args: [nextId]
+      });
+      activePallet = newRes.rows[0];
+      palletsRes.rows.unshift(activePallet);
     }
 
     res.json({
@@ -95,7 +101,7 @@ app.get('/api/dashboard', async (req, res) => {
       borrowedItems: borrowedRes.rows
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "DB Error: " + err.message });
   }
 });
 
@@ -129,7 +135,7 @@ app.post('/api/pallets/new', async (req, res) => {
   }
 });
 
-// 3. Input SFC Satuan / Massal
+// 3. Input SFC Satuan / Massal (Batch Turso - Cepat & Anti Timeout)
 app.post('/api/items', async (req, res) => {
   const { sfcs, palletId } = req.body;
   if (!sfcs || !Array.isArray(sfcs) || sfcs.length === 0) {
@@ -139,22 +145,29 @@ app.post('/api/items', async (req, res) => {
   try {
     await ensureDB();
     const db = getDB();
-    let added = 0;
-    let duplicates = [];
 
-    for (let rawSfc of sfcs) {
-      const sfc = String(rawSfc).trim().toUpperCase();
-      if (!sfc) continue;
+    const uniqueSfcs = [...new Set(sfcs.map(s => String(s).trim().toUpperCase()).filter(Boolean))];
+    if (uniqueSfcs.length === 0) {
+      return res.status(400).json({ error: 'Tidak ada nomor SFC valid' });
+    }
 
-      try {
-        await db.execute({
-          sql: "INSERT INTO items (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
-          args: [sfc, palletId]
-        });
-        added++;
-      } catch (e) {
-        duplicates.push(sfc);
-      }
+    // Cek SFC yang sudah ada sekaligus dalam 1 query agar hemat waktu di Vercel
+    const placeholders = uniqueSfcs.map(() => '?').join(',');
+    const existingRes = await db.execute({
+      sql: `SELECT sfc FROM items WHERE sfc IN (${placeholders})`,
+      args: uniqueSfcs
+    });
+    const existingSet = new Set(existingRes.rows.map(r => String(r.sfc)));
+
+    const toInsert = uniqueSfcs.filter(sfc => !existingSet.has(sfc));
+    const duplicates = uniqueSfcs.filter(sfc => existingSet.has(sfc));
+
+    if (toInsert.length > 0) {
+      const statements = toInsert.map(sfc => ({
+        sql: "INSERT INTO items (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
+        args: [sfc, palletId]
+      }));
+      await db.batch(statements, "write");
     }
 
     const countRes = await db.execute({
@@ -168,9 +181,9 @@ app.post('/api/items', async (req, res) => {
       });
     }
 
-    res.json({ added, duplicates });
+    res.json({ added: toInsert.length, duplicates });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Gagal simpan SFC: " + err.message });
   }
 });
 
@@ -224,8 +237,10 @@ app.delete('/api/pallets/:id', async (req, res) => {
     await ensureDB();
     const db = getDB();
     const palletId = req.params.id;
-    await db.execute({ sql: "DELETE FROM items WHERE pallet_id = ?", args: [palletId] });
-    await db.execute({ sql: "DELETE FROM pallets WHERE id = ?", args: [palletId] });
+    await db.batch([
+      { sql: "DELETE FROM items WHERE pallet_id = ?", args: [palletId] },
+      { sql: "DELETE FROM pallets WHERE id = ?", args: [palletId] }
+    ], "write");
     res.json({ message: `Palet ${palletId} beserta seluruh isinya berhasil dihapus` });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -340,7 +355,7 @@ app.get('/api/export/:palletId', async (req, res) => {
   }
 });
 
-// 11. Render Langsung Halaman Web (Tanpa Regex Literal Sama Sekali)
+// 11. Render Langsung Halaman Web
 const htmlPage = String.raw`<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -382,6 +397,11 @@ const htmlPage = String.raw`<!DOCTYPE html>
   </nav>
 
   <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+
+    <div id="db-error-banner" class="hidden bg-rose-50 border border-rose-300 text-rose-800 px-5 py-4 rounded-2xl text-sm">
+      <strong class="font-bold block mb-1">⚠️ Koneksi Database Turso Bermasalah:</strong>
+      <span id="db-error-text" class="mono text-xs"></span>
+    </div>
 
     <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
       <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80">
@@ -477,7 +497,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
           <input type="file" id="txt-file-input" accept=".txt" onchange="loadTxtFile(event)" class="text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
         </div>
         <textarea id="bulk-sfc-text" rows="4" placeholder="Paste daftar nomor SFC di sini (1 baris = 1 SFC)&#10;Contoh:&#10;SFC261126000101&#10;SFC261126000102" class="w-full mono text-sm p-4 rounded-xl border border-slate-300 focus:ring-2 focus:ring-indigo-500 outline-none"></textarea>
-        <button onclick="handleBulkSubmit()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-6 py-2.5 rounded-xl shadow-sm transition text-sm">
+        <button id="bulk-submit-btn" onclick="handleBulkSubmit()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-6 py-2.5 rounded-xl shadow-sm transition text-sm">
           Proses Semua SFC ke Palet Aktif
         </button>
       </div>
@@ -644,7 +664,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
       toast.className = bg + ' text-white px-5 py-3 rounded-xl shadow-lg text-sm font-medium transition-all duration-300';
       toast.textContent = message;
       container.appendChild(toast);
-      setTimeout(() => toast.remove(), 3500);
+      setTimeout(() => toast.remove(), 4500);
     }
 
     function switchTab(tabName) {
@@ -666,10 +686,14 @@ const htmlPage = String.raw`<!DOCTYPE html>
         const data = await res.json();
 
         if (!res.ok) {
-          showToast(data.error || 'Gagal memuat database', 'error');
+          const banner = document.getElementById('db-error-banner');
+          const errText = document.getElementById('db-error-text');
+          banner.classList.remove('hidden');
+          errText.textContent = data.error || 'Server Error 500';
           return;
         }
 
+        document.getElementById('db-error-banner').classList.add('hidden');
         if (!data || !data.activePallet) return;
 
         currentActivePalletId = data.activePallet.id;
@@ -768,19 +792,33 @@ const htmlPage = String.raw`<!DOCTYPE html>
 
     async function handleBulkSubmit() {
       const textarea = document.getElementById('bulk-sfc-text');
+      const btn = document.getElementById('bulk-submit-btn');
       const lines = textarea.value.split(String.fromCharCode(10)).map(l => l.trim()).filter(Boolean);
       if (lines.length === 0) return showToast('Daftar SFC masih kosong!', 'error');
 
-      const res = await fetch('/api/items', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sfcs: lines, palletId: currentActivePalletId })
-      });
-      const result = await res.json();
-      if (!res.ok) return showToast(result.error, 'error');
-      showToast(result.added + ' SFC masuk. ' + result.duplicates.length + ' duplikat dilewati.');
-      textarea.value = '';
-      loadDashboard();
+      btn.disabled = true;
+      btn.textContent = 'Menyimpan ' + lines.length + ' SFC...';
+
+      try {
+        const res = await fetch('/api/items', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sfcs: lines, palletId: currentActivePalletId })
+        });
+        const result = await res.json();
+        if (!res.ok) {
+          showToast(result.error || 'Gagal menyimpan data', 'error');
+        } else {
+          showToast(result.added + ' SFC masuk. ' + result.duplicates.length + ' duplikat dilewati.');
+          textarea.value = '';
+          loadDashboard();
+        }
+      } catch (err) {
+        showToast('Error jaringan: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Proses Semua SFC ke Palet Aktif';
+      }
     }
 
     async function createNewPallet() {
