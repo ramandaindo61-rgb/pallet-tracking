@@ -1,60 +1,116 @@
 const express = require('express');
 const cors = require('cors');
-const { createClient } = require('@libsql/client');
 const ExcelJS = require('exceljs');
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-// Koneksi Turso Database (Mode Web/HTTP)
-function getDB() {
-  const url = (process.env.TURSO_DATABASE_URL || '').trim();
+// Koneksi Langsung ke Turso HTTP Pipeline API (Tanpa dependensi @libsql/client agar 100% bebas crash di Vercel)
+function getTursoConfig() {
+  const rawUrl = (process.env.TURSO_DATABASE_URL || '').trim();
   const authToken = (process.env.TURSO_AUTH_TOKEN || '').trim();
-  if (!url) {
-    throw new Error("Environment variable TURSO_DATABASE_URL belum diatur di Vercel.");
+  if (!rawUrl) {
+    throw new Error("Environment variable TURSO_DATABASE_URL belum diisi di Settings Vercel!");
   }
-  return createClient({
-    url: url.replace(/^libsql:\/\//, 'https://'),
-    authToken: authToken || undefined,
+  const httpUrl = rawUrl.replace(/^libsql:\/\//, 'https://').replace(/\/$/, '') + '/v2/pipeline';
+  return { httpUrl, authToken };
+}
+
+function toTursoArg(val) {
+  if (val === null || val === undefined) return { type: 'null' };
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? { type: 'integer', value: String(val) } : { type: 'float', value: val };
+  }
+  return { type: 'text', value: String(val) };
+}
+
+function parseTursoResult(resObj) {
+  if (resObj.type === 'error') {
+    throw new Error(resObj.error?.message || 'Turso SQL Error');
+  }
+  const result = resObj.response?.result;
+  if (!result) return { rows: [] };
+  const cols = result.cols.map(c => c.name);
+  const rows = (result.rows || []).map(row => {
+    const obj = {};
+    cols.forEach((col, i) => {
+      const cell = row[i];
+      if (!cell || cell.type === 'null') obj[col] = null;
+      else if (cell.type === 'integer') obj[col] = Number(cell.value);
+      else if (cell.type === 'float') obj[col] = parseFloat(cell.value);
+      else obj[col] = cell.value;
+    });
+    return obj;
   });
+  return { rows };
+}
+
+async function dbBatch(statements) {
+  const { httpUrl, authToken } = getTursoConfig();
+  const requests = statements.map(s => {
+    const stmt = typeof s === 'string' ? { sql: s, args: [] } : s;
+    return {
+      type: 'execute',
+      stmt: {
+        sql: stmt.sql,
+        args: (stmt.args || []).map(toTursoArg)
+      }
+    };
+  });
+  requests.push({ type: 'close' });
+
+  const response = await fetch(httpUrl, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${authToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ requests })
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Turso HTTP ${response.status}: ${errText}`);
+  }
+
+  const data = await response.json();
+  return data.results.slice(0, -1).map(parseTursoResult);
+}
+
+async function dbExecute(sql, args = []) {
+  const [res] = await dbBatch([{ sql, args }]);
+  return res;
 }
 
 let dbInitialized = false;
 async function ensureDB() {
   if (dbInitialized) return;
-  const db = getDB();
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS pallets (
+  await dbBatch([
+    `CREATE TABLE IF NOT EXISTS pallets (
       id TEXT PRIMARY KEY,
       status TEXT DEFAULT 'ACTIVE',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  await db.execute(`
-    CREATE TABLE IF NOT EXISTS items (
+    )`,
+    `CREATE TABLE IF NOT EXISTS items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sfc TEXT UNIQUE NOT NULL,
       pallet_id TEXT NOT NULL,
       status TEXT DEFAULT 'IN_PALLET',
       borrowed_by TEXT,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
+    )`
+  ]);
 
-  const existing = await db.execute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
+  const existing = await dbExecute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (existing.rows.length === 0) {
-    await db.execute({
-      sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')",
-      args: ['PLT-0001'],
-    });
+    await dbExecute("INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", ['PLT-0001']);
   }
   dbInitialized = true;
 }
 
-async function getNextPalletId(db) {
-  const res = await db.execute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
+async function getNextPalletId() {
+  const res = await dbExecute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (res.rows.length === 0) return 'PLT-0001';
   const lastId = String(res.rows[0].id);
   const num = parseInt(lastId.replace('PLT-', ''), 10) + 1;
@@ -65,32 +121,25 @@ async function getNextPalletId(db) {
 app.get('/api/dashboard', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
-    const palletsRes = await db.execute(`
-      SELECT p.id, p.status, p.created_at,
-             COUNT(CASE WHEN i.status = 'IN_PALLET' THEN 1 END) as active_count,
-             COUNT(CASE WHEN i.status = 'BORROWED' THEN 1 END) as borrowed_count
-      FROM pallets p
-      LEFT JOIN items i ON p.id = i.pallet_id
-      GROUP BY p.id
-      ORDER BY p.id DESC
-    `);
-
-    const borrowedRes = await db.execute(`
-      SELECT id, sfc, pallet_id, borrowed_by, updated_at
-      FROM items
-      WHERE status = 'BORROWED'
-      ORDER BY updated_at DESC
-    `);
+    const [palletsRes, borrowedRes] = await dbBatch([
+      `SELECT p.id, p.status, p.created_at,
+              COUNT(CASE WHEN i.status = 'IN_PALLET' THEN 1 END) as active_count,
+              COUNT(CASE WHEN i.status = 'BORROWED' THEN 1 END) as borrowed_count
+       FROM pallets p
+       LEFT JOIN items i ON p.id = i.pallet_id
+       GROUP BY p.id
+       ORDER BY p.id DESC`,
+      `SELECT id, sfc, pallet_id, borrowed_by, updated_at
+       FROM items
+       WHERE status = 'BORROWED'
+       ORDER BY updated_at DESC`
+    ]);
 
     let activePallet = palletsRes.rows.find(p => p.status === 'ACTIVE');
     if (!activePallet) {
-      const nextId = await getNextPalletId(db);
-      await db.execute({ sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", args: [nextId] });
-      const newRes = await db.execute({
-        sql: "SELECT id, status, created_at, 0 as active_count, 0 as borrowed_count FROM pallets WHERE id = ?",
-        args: [nextId]
-      });
+      const nextId = await getNextPalletId();
+      await dbExecute("INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
+      const newRes = await dbExecute("SELECT id, status, created_at, 0 as active_count, 0 as borrowed_count FROM pallets WHERE id = ?", [nextId]);
       activePallet = newRes.rows[0];
       palletsRes.rows.unshift(activePallet);
     }
@@ -101,7 +150,7 @@ app.get('/api/dashboard', async (req, res) => {
       borrowedItems: borrowedRes.rows
     });
   } catch (err) {
-    res.status(500).json({ error: "DB Error: " + err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -109,25 +158,15 @@ app.get('/api/dashboard', async (req, res) => {
 app.post('/api/pallets/new', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
-    const currentRes = await db.execute("SELECT id FROM pallets WHERE status = 'ACTIVE'");
+    const currentRes = await dbExecute("SELECT id FROM pallets WHERE status = 'ACTIVE'");
     for (const row of currentRes.rows) {
-      const countRes = await db.execute({
-        sql: "SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'",
-        args: [row.id]
-      });
+      const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [row.id]);
       const newStatus = Number(countRes.rows[0].cnt) >= 120 ? 'FULL' : 'SHORTAGE';
-      await db.execute({
-        sql: "UPDATE pallets SET status = ? WHERE id = ?",
-        args: [newStatus, row.id]
-      });
+      await dbExecute("UPDATE pallets SET status = ? WHERE id = ?", [newStatus, row.id]);
     }
 
-    const nextId = await getNextPalletId(db);
-    await db.execute({
-      sql: "INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')",
-      args: [nextId]
-    });
+    const nextId = await getNextPalletId();
+    await dbExecute("INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
 
     res.json({ message: `Palet baru ${nextId} berhasil dibuat`, palletId: nextId });
   } catch (err) {
@@ -135,7 +174,7 @@ app.post('/api/pallets/new', async (req, res) => {
   }
 });
 
-// 3. Input SFC Satuan / Massal (Batch Turso - Cepat & Anti Timeout)
+// 3. Input SFC Satuan / Massal
 app.post('/api/items', async (req, res) => {
   const { sfcs, palletId } = req.body;
   if (!sfcs || !Array.isArray(sfcs) || sfcs.length === 0) {
@@ -144,19 +183,13 @@ app.post('/api/items', async (req, res) => {
 
   try {
     await ensureDB();
-    const db = getDB();
-
     const uniqueSfcs = [...new Set(sfcs.map(s => String(s).trim().toUpperCase()).filter(Boolean))];
     if (uniqueSfcs.length === 0) {
       return res.status(400).json({ error: 'Tidak ada nomor SFC valid' });
     }
 
-    // Cek SFC yang sudah ada sekaligus dalam 1 query agar hemat waktu di Vercel
     const placeholders = uniqueSfcs.map(() => '?').join(',');
-    const existingRes = await db.execute({
-      sql: `SELECT sfc FROM items WHERE sfc IN (${placeholders})`,
-      args: uniqueSfcs
-    });
+    const existingRes = await dbExecute(`SELECT sfc FROM items WHERE sfc IN (${placeholders})`, uniqueSfcs);
     const existingSet = new Set(existingRes.rows.map(r => String(r.sfc)));
 
     const toInsert = uniqueSfcs.filter(sfc => !existingSet.has(sfc));
@@ -167,23 +200,17 @@ app.post('/api/items', async (req, res) => {
         sql: "INSERT INTO items (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
         args: [sfc, palletId]
       }));
-      await db.batch(statements, "write");
+      await dbBatch(statements);
     }
 
-    const countRes = await db.execute({
-      sql: "SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'",
-      args: [palletId]
-    });
+    const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
     if (Number(countRes.rows[0].cnt) >= 120) {
-      await db.execute({
-        sql: "UPDATE pallets SET status = 'FULL' WHERE id = ? AND status != 'ACTIVE'",
-        args: [palletId]
-      });
+      await dbExecute("UPDATE pallets SET status = 'FULL' WHERE id = ? AND status != 'ACTIVE'", [palletId]);
     }
 
     res.json({ added: toInsert.length, duplicates });
   } catch (err) {
-    res.status(500).json({ error: "Gagal simpan SFC: " + err.message });
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -191,11 +218,7 @@ app.post('/api/items', async (req, res) => {
 app.get('/api/pallets/:id', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
-    const itemsRes = await db.execute({
-      sql: "SELECT * FROM items WHERE pallet_id = ? ORDER BY id DESC",
-      args: [req.params.id]
-    });
+    const itemsRes = await dbExecute("SELECT * FROM items WHERE pallet_id = ? ORDER BY id DESC", [req.params.id]);
     res.json({ palletId: req.params.id, items: itemsRes.rows });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -206,23 +229,16 @@ app.get('/api/pallets/:id', async (req, res) => {
 app.delete('/api/items/:sfc', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
     const sfc = req.params.sfc.toUpperCase();
-    const itemRes = await db.execute({ sql: "SELECT pallet_id FROM items WHERE sfc = ?", args: [sfc] });
+    const itemRes = await dbExecute("SELECT pallet_id FROM items WHERE sfc = ?", [sfc]);
     if (itemRes.rows.length === 0) return res.status(404).json({ error: 'SFC tidak ditemukan' });
 
     const palletId = itemRes.rows[0].pallet_id;
-    await db.execute({ sql: "DELETE FROM items WHERE sfc = ?", args: [sfc] });
+    await dbExecute("DELETE FROM items WHERE sfc = ?", [sfc]);
 
-    const countRes = await db.execute({
-      sql: "SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'",
-      args: [palletId]
-    });
+    const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
     if (Number(countRes.rows[0].cnt) < 120) {
-      await db.execute({
-        sql: "UPDATE pallets SET status = 'SHORTAGE' WHERE id = ? AND status = 'FULL'",
-        args: [palletId]
-      });
+      await dbExecute("UPDATE pallets SET status = 'SHORTAGE' WHERE id = ? AND status = 'FULL'", [palletId]);
     }
 
     res.json({ message: `SFC ${sfc} berhasil dihapus` });
@@ -235,12 +251,11 @@ app.delete('/api/items/:sfc', async (req, res) => {
 app.delete('/api/pallets/:id', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
     const palletId = req.params.id;
-    await db.batch([
+    await dbBatch([
       { sql: "DELETE FROM items WHERE pallet_id = ?", args: [palletId] },
       { sql: "DELETE FROM pallets WHERE id = ?", args: [palletId] }
-    ], "write");
+    ]);
     res.json({ message: `Palet ${palletId} beserta seluruh isinya berhasil dihapus` });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -252,9 +267,8 @@ app.post('/api/borrow', async (req, res) => {
   const { sfc, division } = req.body;
   try {
     await ensureDB();
-    const db = getDB();
     const cleanSfc = String(sfc).trim().toUpperCase();
-    const check = await db.execute({ sql: "SELECT * FROM items WHERE sfc = ?", args: [cleanSfc] });
+    const check = await dbExecute("SELECT * FROM items WHERE sfc = ?", [cleanSfc]);
     if (check.rows.length === 0) {
       return res.status(404).json({ error: 'Nomor SFC tidak terdaftar di palet mana pun!' });
     }
@@ -262,10 +276,7 @@ app.post('/api/borrow', async (req, res) => {
       return res.status(400).json({ error: `SFC ini sedang dipinjam oleh ${check.rows[0].borrowed_by}` });
     }
 
-    await db.execute({
-      sql: "UPDATE items SET status = 'BORROWED', borrowed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?",
-      args: [String(division).trim(), cleanSfc]
-    });
+    await dbExecute("UPDATE items SET status = 'BORROWED', borrowed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [String(division).trim(), cleanSfc]);
 
     res.json({ message: `SFC ${cleanSfc} dicatat dipinjam oleh ${division}` });
   } catch (err) {
@@ -278,11 +289,7 @@ app.post('/api/return', async (req, res) => {
   const { sfc } = req.body;
   try {
     await ensureDB();
-    const db = getDB();
-    await db.execute({
-      sql: "UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?",
-      args: [sfc]
-    });
+    await dbExecute("UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [sfc]);
     res.json({ message: `SFC ${sfc} telah dikembalikan ke palet asalnya` });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -293,12 +300,8 @@ app.post('/api/return', async (req, res) => {
 app.get('/api/search/:sfc', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
     const query = `%${req.params.sfc.trim().toUpperCase()}%`;
-    const result = await db.execute({
-      sql: "SELECT * FROM items WHERE sfc LIKE ? LIMIT 20",
-      args: [query]
-    });
+    const result = await dbExecute("SELECT * FROM items WHERE sfc LIKE ? LIMIT 20", [query]);
     res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -309,7 +312,6 @@ app.get('/api/search/:sfc', async (req, res) => {
 app.get('/api/export/:palletId', async (req, res) => {
   try {
     await ensureDB();
-    const db = getDB();
     const { palletId } = req.params;
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet(palletId === 'ALL' ? 'Semua Palet' : palletId);
@@ -330,7 +332,7 @@ app.get('/api/export/:palletId', async (req, res) => {
       args = [palletId];
     }
 
-    const itemsRes = await db.execute({ sql: query, args });
+    const itemsRes = await dbExecute(query, args);
     itemsRes.rows.forEach((row, index) => {
       sheet.addRow({
         no: index + 1,
@@ -683,7 +685,13 @@ const htmlPage = String.raw`<!DOCTYPE html>
 
       try {
         const res = await fetch('/api/dashboard');
-        const data = await res.json();
+        const text = await res.text();
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch (e) {
+          throw new Error('Server crash: ' + text.slice(0, 120));
+        }
 
         if (!res.ok) {
           const banner = document.getElementById('db-error-banner');
@@ -754,7 +762,10 @@ const htmlPage = String.raw`<!DOCTYPE html>
             '</tr>'
           ).join('');
       } catch (err) {
-        console.error('Error load dashboard:', err);
+        const banner = document.getElementById('db-error-banner');
+        const errText = document.getElementById('db-error-text');
+        banner.classList.remove('hidden');
+        errText.textContent = err.message;
       }
     }
 
