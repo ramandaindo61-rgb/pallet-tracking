@@ -1,5 +1,6 @@
 const express = require('express');
 const path = require('path');
+const fs = require('fs');
 const { createClient } = require('@libsql/client');
 const ExcelJS = require('exceljs');
 
@@ -7,19 +8,27 @@ const app = express();
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// Sajikan file statis dari folder public atau root
-app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.static(__dirname));
-
 const MAX_CAPACITY = 120;
 
-// Inisialisasi koneksi Turso (@libsql/client)
+function resolveIndexHtml() {
+  const candidates = [
+    path.join(__dirname, 'public', 'index.html'),
+    path.join(__dirname, 'index.html'),
+    path.join(process.cwd(), 'public', 'index.html'),
+    path.join(process.cwd(), 'index.html')
+  ];
+  for (const filePath of candidates) {
+    if (fs.existsSync(filePath)) return filePath;
+  }
+  return null;
+}
+
 function getDb() {
   const url = process.env.TURSO_DATABASE_URL;
   const authToken = process.env.TURSO_AUTH_TOKEN;
 
   if (!url) {
-    throw new Error('TURSO_DATABASE_URL belum diatur di Environment Variables!');
+    throw new Error('TURSO_DATABASE_URL belum diatur di Environment Variables Vercel!');
   }
 
   return createClient({
@@ -55,7 +64,6 @@ async function initDb() {
     )
   `);
 
-  // Pastikan minimal ada 1 palet aktif (PLT-0001)
   const existing = await db.execute(`SELECT * FROM pallets ORDER BY id DESC LIMIT 1`);
   if (existing.rows.length === 0) {
     const now = getNowString();
@@ -151,7 +159,6 @@ async function syncPalletStatus(db, palletCode) {
   }
 }
 
-// Middleware memastikan tabel siap
 app.use('/api', async (req, res, next) => {
   try {
     await initDb();
@@ -162,7 +169,6 @@ app.use('/api', async (req, res, next) => {
   }
 });
 
-// 1. GET Status Utama & Semua Palet
 app.get('/api/status', async (req, res) => {
   try {
     const db = getDb();
@@ -199,7 +205,6 @@ app.get('/api/status', async (req, res) => {
   }
 });
 
-// 2. POST Scan SFC Satuan
 app.post('/api/scan', async (req, res) => {
   try {
     const sfc = String(req.body.sfc || '').trim().toUpperCase();
@@ -243,7 +248,6 @@ app.post('/api/scan', async (req, res) => {
   }
 });
 
-// 3. POST Input Massal SFC
 app.post('/api/scan-bulk', async (req, res) => {
   try {
     const sfcs = Array.isArray(req.body.sfcs) ? req.body.sfcs : [];
@@ -288,7 +292,6 @@ app.post('/api/scan-bulk', async (req, res) => {
   }
 });
 
-// 4. POST Tutup Palet Manual & Buat Baru
 app.post('/api/new-pallet', async (req, res) => {
   try {
     const db = getDb();
@@ -327,7 +330,6 @@ app.post('/api/new-pallet', async (req, res) => {
   }
 });
 
-// 5. POST Peminjaman Baterai
 app.post('/api/borrow', async (req, res) => {
   try {
     const sfc = String(req.body.sfc || '').trim().toUpperCase();
@@ -368,7 +370,6 @@ app.post('/api/borrow', async (req, res) => {
   }
 });
 
-// 6. POST Kembalikan Baterai
 app.post('/api/return', async (req, res) => {
   try {
     const sfc = String(req.body.sfc || '').trim().toUpperCase();
@@ -396,7 +397,6 @@ app.post('/api/return', async (req, res) => {
   }
 });
 
-// 7. DELETE Hapus SFC dari Palet
 app.delete('/api/battery/:sfc', async (req, res) => {
   try {
     const sfc = String(req.params.sfc || '').trim().toUpperCase();
@@ -423,7 +423,6 @@ app.delete('/api/battery/:sfc', async (req, res) => {
   }
 });
 
-// 8. GET Detail Isi 1 Palet
 app.get('/api/pallet/:code', async (req, res) => {
   try {
     const code = String(req.params.code || '').trim().toUpperCase();
@@ -455,7 +454,6 @@ app.get('/api/pallet/:code', async (req, res) => {
   }
 });
 
-// 9. GET Export Excel 1 Palet (ExcelJS)
 app.get('/api/export-pallet/:code', async (req, res) => {
   try {
     const code = String(req.params.code || '').trim().toUpperCase();
@@ -522,7 +520,6 @@ app.get('/api/export-pallet/:code', async (req, res) => {
   }
 });
 
-// 10. GET Export Semua Palet ke Excel (ExcelJS)
 app.get('/api/export', async (req, res) => {
   try {
     const db = getDb();
@@ -593,12 +590,16 @@ app.get('/api/export', async (req, res) => {
   }
 });
 
-// Fallback ke index.html
+// Sajikan index.html baik dari folder public/ maupun root
 app.get(/.*/, (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  const indexPath = resolveIndexHtml();
+  if (indexPath) {
+    res.sendFile(indexPath);
+  } else {
+    res.status(404).send('File index.html tidak ditemukan di root maupun folder public/.');
+  }
 });
 
-// Jalankan server lokal jika tidak di Vercel
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   app.listen(PORT, () => {
