@@ -1,448 +1,538 @@
 <!DOCTYPE html>
 <html lang="id">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sistem Tracking Palet Baterai - Scrap Room</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise Battery Pallet Tracking</title>
+  <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
   <style>
-    body { font-family: 'Segoe UI', Arial, sans-serif; background: #f4f6f9; margin: 0; padding: 20px; color: #333; }
-    .container { max-width: 1150px; margin: auto; }
-    h1 { text-align: center; color: #1e293b; margin-bottom: 20px; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 20px; }
-    @media (max-width: 850px) { .grid { grid-template-columns: 1fr; } }
-    .card { background: #fff; padding: 20px; border-radius: 10px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
-    .card h2 { margin-top: 0; font-size: 18px; border-bottom: 2px solid #e2e8f0; padding-bottom: 8px; }
-    input, textarea, button { padding: 10px; font-size: 15px; border-radius: 6px; border: 1px solid #cbd5e1; box-sizing: border-box; }
-    textarea { width: 100%; height: 95px; font-family: monospace; margin-bottom: 8px; }
-    button { background: #2563eb; color: white; border: none; cursor: pointer; font-weight: bold; }
-    button:hover { background: #1d4ed8; }
-    .btn-green { background: #16a34a; }
-    .btn-green:hover { background: #15803d; }
-    .btn-orange { background: #ea580c; }
-    .btn-orange:hover { background: #c2410c; }
-    .btn-red { background: #dc2626; }
-    .btn-red:hover { background: #b91c1c; }
-    .btn-dark { background: #334155; }
-    .btn-dark:hover { background: #1e293b; }
-    .status-box { background: #eff6ff; border-left: 5px solid #2563eb; padding: 15px; border-radius: 6px; margin-bottom: 15px; }
-    .counter { font-size: 32px; font-weight: bold; color: #2563eb; }
-    .alert { padding: 12px; border-radius: 6px; margin-top: 10px; font-weight: bold; display: none; }
-    .alert-success { background: #dcfce7; color: #166534; display: block; }
-    .alert-error { background: #fee2e2; color: #991b1b; display: block; }
-    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
-    th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; }
-    th { background: #f8fafc; }
-    .badge { padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; color: white; display: inline-block; }
-    .bg-active { background: #2563eb; }
-    .bg-full { background: #16a34a; }
-    .bg-shortage { background: #dc2626; }
-    .bg-borrowed { background: #ea580c; }
-    #printArea { text-align: center; padding: 15px; border: 1px dashed #94a3b8; margin-top: 10px; background: #fff; }
+    body { font-family: 'Inter', sans-serif; background-color: #f1f5f9; }
+    .mono { font-family: 'JetBrains Mono', monospace; }
     @media print {
       body * { visibility: hidden; }
-      #printArea, #printArea * { visibility: visible; }
-      #printArea { position: absolute; left: 0; top: 0; width: 100%; border: none; }
+      #print-area, #print-area * { visibility: visible; }
+      #print-area { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; }
     }
   </style>
 </head>
-<body>
-<div class="container">
-  <h1>Sistem Tracking Palet Baterai</h1>
+<body class="text-slate-800 antialiased">
 
-  <div class="grid">
-    <div>
-      <!-- 1A. SCAN SATUAN -->
-      <div class="card" style="margin-bottom:20px;">
-        <h2>1A. Scan SFC Satuan & Barcode Palet</h2>
-        <div class="status-box">
-          <div>Pallet ID Aktif: <strong id="activePalletCode" style="font-size:20px;">Memuat...</strong></div>
-          <div>Kapasitas Terisi: <span class="counter" id="batteryCount">0</span> / 120</div>
-        </div>
+  <!-- Toast Notification -->
+  <div id="toast-container" class="fixed top-5 right-5 z-50 flex flex-col gap-2"></div>
 
-        <div style="display:flex; gap:8px;">
-          <input type="text" id="sfcInput" placeholder="Scan atau ketik nomor SFC..." style="flex:1;" autofocus>
-          <button onclick="scanSFC()">Input SFC</button>
-        </div>
-        <div id="scanAlert" class="alert"></div>
-
-        <div id="printArea">
-          <div style="font-weight:bold; margin-bottom:5px;">LABEL BARCODE PALET</div>
-          <svg id="palletBarcode"></svg>
-          <div id="printCountInfo" style="font-size:13px; margin-top:4px;">Jumlah: 0 / 120 Unit</div>
-        </div>
-        <div style="margin-top:10px; display:flex; justify-content:space-between; gap:8px;">
-          <button class="btn-orange" onclick="createNewPalletManual()" style="font-size:13px;">+ Tutup & Buat Palet Baru</button>
-          <button class="btn-dark" onclick="window.print()">Cetak Barcode Palet</button>
+  <!-- Top Navbar -->
+  <nav class="bg-slate-900 text-white shadow-lg sticky top-0 z-40">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center font-bold text-lg shadow-inner">🔋</div>
+        <div>
+          <h1 class="font-bold text-lg tracking-tight leading-none">Smart Pallet Tracking</h1>
+          <span class="text-xs text-slate-400">Battery Warehouse Management System</span>
         </div>
       </div>
 
-      <!-- 1B. INPUT MASSAL -->
-      <div class="card">
-        <h2>1B. Input Massal dari Notepad (120 SFC Sekaligus)</h2>
-        <div style="margin-bottom:8px; font-size:13px; color:#475569;">
-          Pilih file <strong>.txt</strong> dari Notepad atau tempel (Paste) daftar SFC di bawah (1 baris = 1 SFC):
-        </div>
-        <input type="file" id="txtFileInput" accept=".txt" onchange="loadTxtFile(event)" style="width:100%; margin-bottom:8px; padding:6px;">
-        <textarea id="bulkSfcInput" placeholder="Contoh:
-SFC261126000101
-SFC261126000102
-SFC261126000103"></textarea>
-        <button class="btn-green" onclick="scanBulkSFC()">Proses Semua SFC ke Sistem</button>
-        <div id="bulkAlert" class="alert"></div>
+      <!-- Menu Navigasi Rekomendasi AI -->
+      <div class="flex items-center gap-2 bg-slate-800 p-1 rounded-xl">
+        <button onclick="switchTab('operasional')" id="tab-operasional" class="tab-btn bg-blue-600 text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Operasional</button>
+        <button onclick="switchTab('peminjaman')" id="tab-peminjaman" class="tab-btn text-slate-300 hover:text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Log Peminjaman</button>
+        <button onclick="switchTab('pencarian')" id="tab-pencarian" class="tab-btn text-slate-300 hover:text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Lacak SFC</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+
+    <!-- KPI Summary Cards -->
+    <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80">
+        <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Palet Aktif Saat Ini</p>
+        <p id="stat-active-id" class="text-2xl font-bold text-blue-600 mono mt-1">PLT-0001</p>
+      </div>
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80">
+        <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Palet Terdaftar</p>
+        <p id="stat-total-pallets" class="text-2xl font-bold text-slate-800 mt-1">0</p>
+      </div>
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80">
+        <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Baterai di Palet</p>
+        <p id="stat-total-items" class="text-2xl font-bold text-emerald-600 mt-1">0 Unit</p>
+      </div>
+      <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80">
+        <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Sedang Dipinjam Divisi</p>
+        <p id="stat-borrowed-items" class="text-2xl font-bold text-amber-600 mt-1">0 Unit</p>
       </div>
     </div>
 
-    <div>
-      <!-- 2. PEMINJAMAN -->
-      <div class="card" style="margin-bottom:20px;">
-        <h2>2. Peminjaman / Keluar ke Divisi Lain</h2>
-        <div style="display:flex; gap:8px; margin-bottom:8px;">
-          <input type="text" id="borrowSfc" placeholder="Scan SFC yang dipinjam..." style="width:50%;">
-          <input type="text" id="borrowDivision" placeholder="Nama Divisi (misal: QC / R&D)" style="width:50%;">
+    <!-- TAB 1: OPERASIONAL UTAMA -->
+    <div id="view-operasional" class="space-y-8">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+        <!-- Kolom Kiri: Palet Aktif & Barcode -->
+        <div class="lg:col-span-7 bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
+            <div>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-800 mb-1">1A. PALET AKTIF</span>
+              <h2 class="text-xl font-bold text-slate-900">ID: <span id="active-pallet-title" class="mono text-blue-600">PLT-0001</span></h2>
+            </div>
+            <div class="text-right">
+              <span class="text-xs text-slate-500 block">Kapasitas Terisi</span>
+              <span class="text-2xl font-bold text-slate-900"><span id="active-count" class="text-blue-600">0</span> <span class="text-sm font-normal text-slate-400">/ 120 Unit</span></span>
+            </div>
+          </div>
+
+          <!-- Progress Bar Kapasitas -->
+          <div class="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
+            <div id="capacity-bar" class="bg-blue-600 h-2.5 rounded-full transition-all duration-500" style="width: 0%"></div>
+          </div>
+
+          <!-- Input Scan Satuan -->
+          <form onsubmit="handleSingleScan(event)" class="flex gap-2">
+            <input type="text" id="single-sfc-input" placeholder="Scan atau ketik nomor SFC baterai..." class="flex-1 mono text-sm px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" autofocus required />
+            <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition">Input SFC</button>
+          </form>
+
+          <!-- Area Barcode yang Sudah Diperbaiki -->
+          <div id="print-area" class="bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl p-6 flex flex-col items-center justify-center">
+            <span class="text-xs font-bold tracking-widest text-slate-400 uppercase mb-2">LABEL BARCODE PALET</span>
+            <svg id="pallet-barcode" class="max-w-full h-auto"></svg>
+            <p class="text-xs text-slate-500 mt-2">Kapasitas: <span id="barcode-cap-text">0 / 120 Unit</span></p>
+          </div>
+
+          <div class="flex flex-wrap gap-3 pt-2">
+            <button onclick="createNewPallet()" class="flex-1 bg-amber-500 hover:bg-amber-600 text-white font-semibold py-2.5 px-4 rounded-xl shadow-sm transition text-sm">
+              + Tutup & Buat Palet Baru
+            </button>
+            <button onclick="window.print()" class="bg-slate-800 hover:bg-slate-900 text-white font-semibold py-2.5 px-5 rounded-xl shadow-sm transition text-sm">
+              🖨️ Cetak Label Barcode
+            </button>
+          </div>
         </div>
-        <button class="btn-orange" onclick="borrowBattery()">Catat Peminjaman</button>
-        <div id="borrowAlert" class="alert"></div>
+
+        <!-- Kolom Kanan: Peminjaman & Scan Download Cepat -->
+        <div class="lg:col-span-5 space-y-6">
+          <!-- Card 2: Peminjaman -->
+          <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800">2. PEMINJAMAN / KELUAR</span>
+            <h3 class="text-base font-bold text-slate-900">Catat Baterai Keluar ke Divisi Lain</h3>
+            <form onsubmit="handleBorrow(event)" class="space-y-3">
+              <input type="text" id="borrow-sfc" placeholder="Scan SFC yang dipinjam..." class="w-full mono text-sm px-4 py-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500 outline-none" required />
+              <input type="text" id="borrow-div" placeholder="Nama Divisi / PIC (misal: QC / R&D)" class="w-full text-sm px-4 py-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500 outline-none" required />
+              <button type="submit" class="w-full bg-amber-500 hover:bg-amber-600 text-white font-semibold py-2.5 rounded-xl shadow-sm transition text-sm">Catat Peminjaman</button>
+            </form>
+          </div>
+
+          <!-- Card 3: Scan Barcode Palet Auto Download -->
+          <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">3. SCAN BARCODE PALET</span>
+            <h3 class="text-base font-bold text-slate-900">Lihat Isi & Auto-Download Excel</h3>
+            <form onsubmit="handlePalletScan(event)" class="flex gap-2">
+              <input type="text" id="scan-pallet-input" placeholder="Scan Barcode Palet (PLT-0001)..." class="flex-1 mono text-sm px-4 py-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-emerald-500 outline-none" required />
+              <button type="submit" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl shadow-sm transition text-sm">Cek</button>
+            </form>
+            <label class="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+              <input type="checkbox" id="auto-download-check" checked class="rounded text-blue-600 focus:ring-blue-500" />
+              Otomatis unduh file Excel (.xlsx) saat barcode palet di-scan
+            </label>
+          </div>
+        </div>
       </div>
 
-      <!-- 3. SCAN 1 BARCODE PALET -->
-      <div class="card">
-        <h2>3. Scan 1 Barcode Palet (Otomatis Download Excel & Lihat Isi)</h2>
-        <div style="margin-bottom:8px; font-size:13px; color:#475569;">
-          Saat barcode palet di-scan, detail isi langsung tampil dan file Excel otomatis terunduh.
+      <!-- Card 1B: Input Massal Notepad -->
+      <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800">1B. INPUT MASSAL (Hingga 120 SFC)</span>
+            <h3 class="text-base font-bold text-slate-900 mt-1">Upload File .txt dari Notepad atau Paste Daftar SFC</h3>
+          </div>
+          <input type="file" id="txt-file-input" accept=".txt" onchange="loadTxtFile(event)" class="text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
         </div>
-        <div style="display:flex; gap:8px;">
-          <input type="text" id="searchPalletInput" placeholder="Scan Barcode Palet (misal: PLT-0001)" style="flex:1;">
-          <button onclick="searchPallet(true)">Scan & Download</button>
+        <textarea id="bulk-sfc-text" rows="4" placeholder="Paste daftar nomor SFC di sini (1 baris = 1 SFC)&#10;Contoh:&#10;SFC261126000101&#10;SFC261126000102" class="w-full mono text-sm p-4 rounded-xl border border-slate-300 focus:ring-2 focus:ring-indigo-500 outline-none"></textarea>
+        <button onclick="handleBulkSubmit()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-6 py-2.5 rounded-xl shadow-sm transition text-sm">
+          Proses Semua SFC ke Palet Aktif
+        </button>
+      </div>
+
+      <!-- Card 4: Monitoring Status Semua Palet -->
+      <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h3 class="text-lg font-bold text-slate-900">4. Monitoring Status Semua Palet</h3>
+            <p class="text-xs text-slate-500">Klik "Edit / Lihat Isi" untuk menghapus SFC salah input atau menghapus palet</p>
+          </div>
+          <a href="/api/export/ALL" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl shadow-sm transition text-sm">
+            📥 Ekspor Semua Palet (.xlsx)
+          </a>
         </div>
-        <div style="margin-top:8px;">
-          <label style="font-size:13px; cursor:pointer;">
-            <input type="checkbox" id="autoDownloadCheck" checked style="width:auto;"> Otomatis download Excel (.xlsx) saat barcode palet di-scan
-          </label>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="border-b border-slate-200 text-xs font-semibold uppercase text-slate-500 bg-slate-50">
+                <th class="py-3 px-4 rounded-tl-xl">Pallet ID</th>
+                <th class="py-3 px-4">Baterai Aktif</th>
+                <th class="py-3 px-4">Dipinjam</th>
+                <th class="py-3 px-4">Status</th>
+                <th class="py-3 px-4">Waktu Dibuat</th>
+                <th class="py-3 px-4 rounded-tr-xl text-right">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="pallets-table-body" class="divide-y divide-slate-100 text-sm"></tbody>
+          </table>
         </div>
-        <div id="palletDetailResult" style="margin-top:12px; max-height:420px; overflow-y:auto;"></div>
+      </div>
+    </div>
+
+    <!-- TAB 2: LOG PEMINJAMAN (MENU REKOMENDASI AI) -->
+    <div id="view-peminjaman" class="hidden space-y-6">
+      <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4">
+        <div>
+          <h3 class="text-lg font-bold text-slate-900">Daftar Baterai Sedang Dipinjam Divisi Lain</h3>
+          <p class="text-xs text-slate-500">Klik "Kembalikan" jika baterai sudah kembali ke dalam palet</p>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="border-b border-slate-200 text-xs font-semibold uppercase text-slate-500 bg-slate-50">
+                <th class="py-3 px-4">Nomor SFC</th>
+                <th class="py-3 px-4">Asal Palet</th>
+                <th class="py-3 px-4">Peminjam / Divisi</th>
+                <th class="py-3 px-4">Waktu Keluar</th>
+                <th class="py-3 px-4 text-right">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="borrowed-table-body" class="divide-y divide-slate-100 text-sm"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: LACAK SFC GLOBAL (MENU REKOMENDASI AI) -->
+    <div id="view-pencarian" class="hidden space-y-6">
+      <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4 max-w-3xl mx-auto">
+        <h3 class="text-lg font-bold text-slate-900">Pencarian Cepat Nomor SFC</h3>
+        <p class="text-xs text-slate-500">Ketik sebagian atau seluruh nomor SFC untuk mengetahui lokasi palet dan statusnya</p>
+        <input type="text" id="global-search-input" onkeyup="searchSFC(this.value)" placeholder="Masukkan nomor SFC (misal: SFC261126...)" class="w-full mono text-sm px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" />
+        <div id="search-results" class="divide-y divide-slate-100 pt-2"></div>
+      </div>
+    </div>
+
+  </main>
+
+  <!-- MODAL: EDIT ISI PALET & HAPUS PALET -->
+  <div id="pallet-modal" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+    <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+        <div>
+          <h3 class="font-bold text-lg text-slate-900">Detail & Edit Isi Palet <span id="modal-pallet-id" class="mono text-blue-600"></span></h3>
+          <p class="text-xs text-slate-500">Hapus satuan SFC jika terjadi kesalahan scan</p>
+        </div>
+        <button onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-2xl font-bold leading-none">&times;</button>
+      </div>
+
+      <div class="p-6 overflow-y-auto flex-1 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+          <svg id="modal-barcode" class="h-14"></svg>
+          <button id="modal-delete-pallet-btn" class="bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-sm transition">
+            🗑️ Hapus Palet Ini Permanen
+          </button>
+        </div>
+
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="border-b border-slate-200 text-xs uppercase text-slate-400">
+              <th class="py-2 px-3">No</th>
+              <th class="py-2 px-3">Nomor SFC</th>
+              <th class="py-2 px-3">Status</th>
+              <th class="py-2 px-3 text-right">Hapus</th>
+            </tr>
+          </thead>
+          <tbody id="modal-items-body" class="divide-y divide-slate-100"></tbody>
+        </table>
       </div>
     </div>
   </div>
 
-  <!-- 4. MONITORING -->
-  <div class="card">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-      <h2 style="border:none; margin:0;">4. Monitoring Status Semua Palet</h2>
-      <a href="/api/export"><button class="btn-green">Ekspor Semua Palet ke Excel (.xlsx)</button></a>
-    </div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr>
-            <th>Pallet ID</th>
-            <th>Jumlah Baterai Aktif</th>
-            <th>Status Palet</th>
-            <th>Waktu Dibuat</th>
-            <th>Aksi</th>
+  <script>
+    let currentActivePalletId = 'PLT-0001';
+
+    function renderBarcode(elementId, value) {
+      try {
+        JsBarcode(`#${elementId}`, value, {
+          format: "CODE128",
+          lineColor: "#0f172a",
+          width: 2.2,
+          height: 65,
+          displayValue: true,
+          font: "JetBrains Mono",
+          fontSize: 15,
+          margin: 8
+        });
+      } catch (e) {
+        console.error("Gagal render barcode:", e);
+      }
+    }
+
+    function showToast(message, type = 'success') {
+      const container = document.getElementById('toast-container');
+      const toast = document.createElement('div');
+      const bg = type === 'error' ? 'bg-rose-600' : 'bg-slate-900';
+      toast.className = `${bg} text-white px-5 py-3 rounded-xl shadow-lg text-sm font-medium transition-all duration-300`;
+      toast.textContent = message;
+      container.appendChild(toast);
+      setTimeout(() => toast.remove(), 3500);
+    }
+
+    function switchTab(tabName) {
+      ['operasional', 'peminjaman', 'pencarian'].forEach(t => {
+        document.getElementById(`view-${t}`).classList.add('hidden');
+        document.getElementById(`tab-${t}`).classList.remove('bg-blue-600', 'text-white');
+        document.getElementById(`tab-${t}`).classList.add('text-slate-300');
+      });
+      document.getElementById(`view-${tabName}`).classList.remove('hidden');
+      document.getElementById(`tab-${tabName}`).classList.add('bg-blue-600', 'text-white');
+      document.getElementById(`tab-${tabName}`).classList.remove('text-slate-300');
+    }
+
+    async function loadDashboard() {
+      const res = await fetch('/api/dashboard');
+      const data = await res.json();
+
+      currentActivePalletId = data.activePallet.id;
+      const activeCount = Number(data.activePallet.active_count || 0);
+
+      document.getElementById('stat-active-id').textContent = currentActivePalletId;
+      document.getElementById('active-pallet-title').textContent = currentActivePalletId;
+      document.getElementById('active-count').textContent = activeCount;
+      document.getElementById('barcode-cap-text').textContent = `${activeCount} / 120 Unit`;
+
+      const percent = Math.min(100, Math.round((activeCount / 120) * 100));
+      document.getElementById('capacity-bar').style.width = `${percent}%`;
+
+      renderBarcode('pallet-barcode', currentActivePalletId);
+
+      let totalItems = 0;
+      let totalBorrowed = 0;
+      data.pallets.forEach(p => {
+        totalItems += Number(p.active_count || 0);
+        totalBorrowed += Number(p.borrowed_count || 0);
+      });
+      document.getElementById('stat-total-pallets').textContent = data.pallets.length;
+      document.getElementById('stat-total-items').textContent = `${totalItems} Unit`;
+      document.getElementById('stat-borrowed-items').textContent = `${totalBorrowed} Unit`;
+
+      const tbody = document.getElementById('pallets-table-body');
+      tbody.innerHTML = data.pallets.map(p => {
+        let badge = `<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-rose-100 text-rose-700">SHORTAGE</span>`;
+        if (p.status === 'ACTIVE') badge = `<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-blue-100 text-blue-700">ACTIVE</span>`;
+        if (p.status === 'FULL') badge = `<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-100 text-emerald-700">FULL</span>`;
+
+        return `
+          <tr class="hover:bg-slate-50 transition">
+            <td class="py-3.5 px-4 font-bold mono text-slate-900">
+              ${p.id} ${p.status === 'ACTIVE' ? '<span class="text-xs font-normal text-blue-600">(Aktif)</span>' : ''}
+            </td>
+            <td class="py-3.5 px-4 font-semibold">${p.active_count} / 120</td>
+            <td class="py-3.5 px-4 text-amber-600 font-medium">${p.borrowed_count} Unit</td>
+            <td class="py-3.5 px-4">${badge}</td>
+            <td class="py-3.5 px-4 text-slate-500 text-xs">${p.created_at}</td>
+            <td class="py-3.5 px-4 text-right space-x-1.5">
+              <button onclick="openPalletModal('${p.id}')" class="bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Edit / Lihat Isi</button>
+              <a href="/api/export/${p.id}" class="inline-block bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Excel</a>
+              <button onclick="deletePallet('${p.id}')" class="bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">Hapus</button>
+            </td>
           </tr>
-        </thead>
-        <tbody id="palletTableBody"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
-
-<script>
-  function renderBarcode(code) {
-    const svg = document.getElementById('palletBarcode');
-    if (!svg || !code || code === '-') return;
-    if (typeof JsBarcode !== 'undefined') {
-      JsBarcode('#palletBarcode', code, {
-        format: 'CODE128',
-        width: 2,
-        height: 60,
-        displayValue: true,
-        fontSize: 16,
-        margin: 8
-      });
-    } else {
-      svg.innerHTML = `<text x="50%" y="30" text-anchor="middle" font-family="monospace" font-size="18">${code}</text>`;
-    }
-  }
-
-  async function loadStatus() {
-    try {
-      const res = await fetch('/api/status');
-      const data = await res.json();
-
-      if (!data.success) {
-        document.getElementById('activePalletCode').textContent = 'Error DB';
-        showAlert('scanAlert', 'Gagal memuat database: ' + (data.message || 'Cek koneksi Turso di Vercel'), false);
-        return;
-      }
-
-      const code = data.activePallet.pallet_code;
-      document.getElementById('activePalletCode').textContent = code;
-      document.getElementById('batteryCount').textContent = data.count;
-      document.getElementById('printCountInfo').textContent = `Jumlah: ${data.count} / 120 Unit`;
-
-      renderBarcode(code);
-
-      const tbody = document.getElementById('palletTableBody');
-      tbody.innerHTML = '';
-
-      data.allPallets.forEach((p) => {
-        let badgeClass = 'bg-active';
-        if (p.status === 'FULL') badgeClass = 'bg-full';
-        if (p.status === 'SHORTAGE') badgeClass = 'bg-shortage';
-
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-          <td><strong>${p.pallet_code}</strong> ${p.pallet_code === code ? '<span style="font-size:11px;color:#2563eb;">(Aktif)</span>' : ''}</td>
-          <td>${p.count} / 120</td>
-          <td><span class="badge ${badgeClass}">${p.status}</span></td>
-          <td>${p.created_at}</td>
-          <td>
-            <button class="btn-dark" style="padding:5px 10px; font-size:12px; margin-right:5px;" onclick="quickView('${p.pallet_code}')">Lihat & Ubah Isi</button>
-            <a href="/api/export-pallet/${encodeURIComponent(p.pallet_code)}"><button class="btn-green" style="padding:5px 10px; font-size:12px;">Excel</button></a>
-          </td>
         `;
-        tbody.appendChild(tr);
-      });
-    } catch (err) {
-      document.getElementById('activePalletCode').textContent = 'Offline';
-      showAlert('scanAlert', 'Tidak dapat terhubung ke server API: ' + err.message, false);
-    }
-  }
+      }).join('');
 
-  function showAlert(id, msg, isSuccess) {
-    const el = document.getElementById(id);
-    el.textContent = msg;
-    el.className = isSuccess ? 'alert alert-success' : 'alert alert-error';
-  }
-
-  async function scanSFC() {
-    const input = document.getElementById('sfcInput');
-    const sfc = input.value.trim();
-    if (!sfc) {
-      showAlert('scanAlert', 'Nomor SFC tidak boleh kosong!', false);
-      return;
+      const borrowedBody = document.getElementById('borrowed-table-body');
+      borrowedBody.innerHTML = data.borrowedItems.length === 0
+        ? `<tr><td colspan="5" class="py-8 text-center text-slate-400">Tidak ada baterai yang sedang dipinjam</td></tr>`
+        : data.borrowedItems.map(item => `
+          <tr class="hover:bg-slate-50">
+            <td class="py-3 px-4 mono font-semibold text-slate-900">${item.sfc}</td>
+            <td class="py-3 px-4 mono text-blue-600 font-medium">${item.pallet_id}</td>
+            <td class="py-3 px-4 font-medium">${item.borrowed_by}</td>
+            <td class="py-3 px-4 text-xs text-slate-500">${item.updated_at}</td>
+            <td class="py-3 px-4 text-right">
+              <button onclick="returnItem('${item.sfc}')" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg">Kembalikan</button>
+            </td>
+          </tr>
+        `).join('');
     }
 
-    try {
-      const res = await fetch('/api/scan', {
+    async function handleSingleScan(e) {
+      e.preventDefault();
+      const input = document.getElementById('single-sfc-input');
+      const sfc = input.value.trim();
+      if (!sfc) return;
+
+      const res = await fetch('/api/items', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sfc })
+        body: JSON.stringify({ sfcs: [sfc], palletId: currentActivePalletId })
       });
-      const data = await res.json();
-      showAlert('scanAlert', data.message, data.success);
-      if (data.success) {
-        input.value = '';
-        await loadStatus();
+      const result = await res.json();
+      if (result.added > 0) {
+        showToast(`Berhasil menambahkan ${sfc}`);
+      } else {
+        showToast(`SFC ${sfc} sudah terdaftar sebelumnya!`, 'error');
       }
-      input.focus();
-    } catch (err) {
-      showAlert('scanAlert', 'Gagal mengirim data: ' + err.message, false);
-    }
-  }
-
-  async function createNewPalletManual() {
-    if (!confirm('Tutup palet aktif saat ini dan buat palet baru?')) return;
-    try {
-      const res = await fetch('/api/new-pallet', { method: 'POST' });
-      const data = await res.json();
-      showAlert('scanAlert', data.message, data.success);
-      if (data.success) await loadStatus();
-    } catch (err) {
-      showAlert('scanAlert', 'Error: ' + err.message, false);
-    }
-  }
-
-  function loadTxtFile(event) {
-    const file = event.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = function(e) {
-      document.getElementById('bulkSfcInput').value = e.target.result;
-    };
-    reader.readAsText(file);
-  }
-
-  async function scanBulkSFC() {
-    const raw = document.getElementById('bulkSfcInput').value;
-    const sfcs = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    if (sfcs.length === 0) {
-      showAlert('bulkAlert', 'Daftar SFC masih kosong!', false);
-      return;
+      input.value = '';
+      loadDashboard();
     }
 
-    showAlert('bulkAlert', 'Sedang memproses ' + sfcs.length + ' SFC ke database...', true);
-    try {
-      const res = await fetch('/api/scan-bulk', {
+    function loadTxtFile(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        document.getElementById('bulk-sfc-text').value = event.target.result;
+      };
+      reader.readAsText(file);
+    }
+
+    async function handleBulkSubmit() {
+      const textarea = document.getElementById('bulk-sfc-text');
+      const lines = textarea.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      if (lines.length === 0) return showToast('Daftar SFC masih kosong!', 'error');
+
+      const res = await fetch('/api/items', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sfcs })
+        body: JSON.stringify({ sfcs: lines, palletId: currentActivePalletId })
       });
+      const result = await res.json();
+      showToast(`${result.added} SFC masuk. ${result.duplicates.length} duplikat dilewati.`);
+      textarea.value = '';
+      loadDashboard();
+    }
+
+    async function createNewPallet() {
+      if (!confirm('Tutup palet saat ini dan buat ID palet baru?')) return;
+      const res = await fetch('/api/pallets/new', { method: 'POST' });
       const data = await res.json();
-      showAlert('bulkAlert', data.message, data.success);
-      if (data.success) {
-        document.getElementById('bulkSfcInput').value = '';
-        document.getElementById('txtFileInput').value = '';
-        await loadStatus();
-      }
-    } catch (err) {
-      showAlert('bulkAlert', 'Gagal input massal: ' + err.message, false);
-    }
-  }
-
-  async function borrowBattery() {
-    const sfcInput = document.getElementById('borrowSfc');
-    const divInput = document.getElementById('borrowDivision');
-    const sfc = sfcInput.value.trim();
-    const division = divInput.value.trim();
-
-    if (!sfc || !division) {
-      showAlert('borrowAlert', 'Nomor SFC dan Nama Divisi wajib diisi!', false);
-      return;
+      showToast(data.message);
+      loadDashboard();
     }
 
-    try {
+    async function handleBorrow(e) {
+      e.preventDefault();
+      const sfc = document.getElementById('borrow-sfc').value;
+      const division = document.getElementById('borrow-div').value;
       const res = await fetch('/api/borrow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sfc, division })
       });
       const data = await res.json();
-      showAlert('borrowAlert', data.message, data.success);
-      if (data.success) {
-        sfcInput.value = '';
-        await loadStatus();
-      }
-      sfcInput.focus();
-    } catch (err) {
-      showAlert('borrowAlert', 'Gagal mencatat peminjaman: ' + err.message, false);
-    }
-  }
+      if (!res.ok) return showToast(data.error, 'error');
 
-  async function returnBattery(palletCode, sfc) {
-    try {
+      showToast(data.message);
+      document.getElementById('borrow-sfc').value = '';
+      document.getElementById('borrow-div').value = '';
+      loadDashboard();
+    }
+
+    async function returnItem(sfc) {
       const res = await fetch('/api/return', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sfc })
       });
       const data = await res.json();
-      if (data.success) {
-        await loadStatus();
-        await searchPallet(false, palletCode);
-      } else {
-        alert(data.message);
+      showToast(data.message);
+      loadDashboard();
+    }
+
+    function handlePalletScan(e) {
+      e.preventDefault();
+      const palletId = document.getElementById('scan-pallet-input').value.trim().toUpperCase();
+      if (!palletId) return;
+
+      openPalletModal(palletId);
+      if (document.getElementById('auto-download-check').checked) {
+        window.location.href = `/api/export/${palletId}`;
       }
-    } catch (err) {
-      alert('Error: ' + err.message);
-    }
-  }
-
-  async function removeBattery(palletCode, sfc) {
-    if (!confirm(`Hapus SFC ${sfc} dari ${palletCode}?`)) return;
-    try {
-      const res = await fetch('/api/battery/' + encodeURIComponent(sfc), { method: 'DELETE' });
-      const data = await res.json();
-      if (data.success) {
-        await loadStatus();
-        await searchPallet(false, palletCode);
-      } else {
-        alert(data.message);
-      }
-    } catch (err) {
-      alert('Error: ' + err.message);
-    }
-  }
-
-  function quickView(palletCode) {
-    document.getElementById('searchPalletInput').value = palletCode;
-    searchPallet(false, palletCode);
-    document.getElementById('searchPalletInput').scrollIntoView({ behavior: 'smooth' });
-  }
-
-  async function searchPallet(triggerDownload, overrideCode = null) {
-    const code = (overrideCode || document.getElementById('searchPalletInput').value).trim().toUpperCase();
-    const resultDiv = document.getElementById('palletDetailResult');
-    if (!code) {
-      resultDiv.innerHTML = '<div class="alert alert-error">Masukkan atau scan kode palet terlebih dahulu.</div>';
-      return;
+      document.getElementById('scan-pallet-input').value = '';
     }
 
-    try {
-      const res = await fetch('/api/pallet/' + encodeURIComponent(code));
+    async function openPalletModal(palletId) {
+      const res = await fetch(`/api/pallets/${palletId}`);
       const data = await res.json();
 
-      if (!data.success) {
-        resultDiv.innerHTML = `<div class="alert alert-error">${data.message}</div>`;
+      document.getElementById('modal-pallet-id').textContent = palletId;
+      renderBarcode('modal-barcode', palletId);
+
+      document.getElementById('modal-delete-pallet-btn').onclick = () => deletePallet(palletId, true);
+
+      const tbody = document.getElementById('modal-items-body');
+      tbody.innerHTML = data.items.length === 0
+        ? `<tr><td colspan="4" class="py-6 text-center text-slate-400">Palet ini masih kosong</td></tr>`
+        : data.items.map((item, idx) => `
+          <tr>
+            <td class="py-2.5 px-3 text-slate-400">${idx + 1}</td>
+            <td class="py-2.5 px-3 mono font-semibold text-slate-800">${item.sfc}</td>
+            <td class="py-2.5 px-3 text-xs">
+              ${item.status === 'IN_PALLET' ? '<span class="text-emerald-600 font-semibold">Di Palet</span>' : `<span class="text-amber-600 font-semibold">Dipinjam (${item.borrowed_by})</span>`}
+            </td>
+            <td class="py-2.5 px-3 text-right">
+              <button onclick="deleteSFC('${item.sfc}', '${palletId}')" class="text-rose-600 hover:text-rose-800 font-semibold text-xs">Hapus</button>
+            </td>
+          </tr>
+        `).join('');
+
+      const modal = document.getElementById('pallet-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeModal() {
+      const modal = document.getElementById('pallet-modal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    async function deleteSFC(sfc, palletId) {
+      if (!confirm(`Hapus nomor SFC ${sfc} dari palet ${palletId}?`)) return;
+      const res = await fetch(`/api/items/${sfc}`, { method: 'DELETE' });
+      const data = await res.json();
+      showToast(data.message);
+      openPalletModal(palletId);
+      loadDashboard();
+    }
+
+    async function deletePallet(palletId, fromModal = false) {
+      if (!confirm(`PERINGATAN: Hapus palet ${palletId} beserta SELURUH data baterai di dalamnya secara permanen?`)) return;
+      const res = await fetch(`/api/pallets/${palletId}`, { method: 'DELETE' });
+      const data = await res.json();
+      showToast(data.message);
+      if (fromModal) closeModal();
+      loadDashboard();
+    }
+
+    async function searchSFC(query) {
+      const container = document.getElementById('search-results');
+      if (query.trim().length < 2) {
+        container.innerHTML = '';
         return;
       }
-
-      const p = data.pallet;
-      let rowsHtml = '';
-      if (data.items.length === 0) {
-        rowsHtml = '<tr><td colspan="5" style="text-align:center;">Belum ada baterai di palet ini.</td></tr>';
-      } else {
-        data.items.forEach((item, idx) => {
-          const isBorrowed = item.status === 'BORROWED';
-          rowsHtml += `
-            <tr>
-              <td>${idx + 1}</td>
-              <td><code>${item.sfc}</code></td>
-              <td><span class="badge ${isBorrowed ? 'bg-borrowed' : 'bg-full'}">${item.status}</span></td>
-              <td>${item.division}</td>
-              <td>
-                ${isBorrowed ? `<button class="btn-green" style="padding:3px 7px; font-size:11px;" onclick="returnBattery('${p.pallet_code}', '${item.sfc}')">Kembalikan</button>` : ''}
-                <button class="btn-red" style="padding:3px 7px; font-size:11px;" onclick="removeBattery('${p.pallet_code}', '${item.sfc}')">Hapus</button>
-              </td>
-            </tr>
-          `;
-        });
-      }
-
-      resultDiv.innerHTML = `
-        <div style="background:#f8fafc; padding:10px; border-radius:6px; border:1px solid #cbd5e1; margin-bottom:8px;">
-          <strong>${p.pallet_code}</strong> | Terisi: <strong>${data.activeCount}/120</strong> | Status: <strong>${p.status}</strong>
-          <a href="/api/export-pallet/${encodeURIComponent(p.pallet_code)}"><button class="btn-green" style="float:right; padding:4px 8px; font-size:12px;">Download Excel</button></a>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>No</th>
-              <th>Nomor SFC</th>
-              <th>Status</th>
-              <th>Divisi</th>
-              <th>Aksi</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      `;
-
-      const autoCheck = document.getElementById('autoDownloadCheck').checked;
-      if (triggerDownload && autoCheck) {
-        window.location.href = '/api/export-pallet/' + encodeURIComponent(p.pallet_code);
-      }
-    } catch (err) {
-      resultDiv.innerHTML = `<div class="alert alert-error">Gagal mengambil data palet: ${err.message}</div>`;
+      const res = await fetch(`/api/search/${encodeURIComponent(query)}`);
+      const items = await res.json();
+      container.innerHTML = items.length === 0
+        ? `<p class="text-sm text-slate-400 py-4">SFC tidak ditemukan.</p>`
+        : items.map(i => `
+          <div class="py-3 flex items-center justify-between">
+            <div>
+              <span class="mono font-bold text-slate-900">${i.sfc}</span>
+              <span class="text-xs text-slate-500 block">Lokasi: <strong class="text-blue-600">${i.pallet_id}</strong> • Status: ${i.status === 'IN_PALLET' ? 'Tersedia di Palet' : `Dipinjam (${i.borrowed_by})`}</span>
+            </div>
+            <button onclick="openPalletModal('${i.pallet_id}')" class="text-xs bg-slate-100 hover:bg-slate-200 font-semibold px-3 py-1.5 rounded-lg">Buka Palet</button>
+          </div>
+        `).join('');
     }
-  }
 
-  document.getElementById('sfcInput').addEventListener('keypress', e => {
-    if (e.key === 'Enter') { e.preventDefault(); scanSFC(); }
-  });
-  document.getElementById('searchPalletInput').addEventListener('keypress', e => {
-    if (e.key === 'Enter') { e.preventDefault(); searchPallet(true); }
-  });
-  document.getElementById('borrowSfc').addEventListener('keypress', e => {
-    if (e.key === 'Enter') { e.preventDefault(); document.getElementById('borrowDivision').focus(); }
-  });
-  document.getElementById('borrowDivision').addEventListener('keypress', e => {
-    if (e.key === 'Enter') { e.preventDefault(); borrowBattery(); }
-  });
-
-  window.addEventListener('DOMContentLoaded', loadStatus);
-</script>
+    window.addEventListener('DOMContentLoaded', loadDashboard);
+  </script>
 </body>
 </html>
