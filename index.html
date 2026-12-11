@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sistem Tracking Palet Baterai - Scrap Room</title>
   <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <style>
     body { font-family: 'Segoe UI', Arial, sans-serif; background: #f4f6f9; margin: 0; padding: 20px; color: #333; }
     .container { max-width: 1150px; margin: auto; }
@@ -15,7 +14,6 @@
     .card { background: #fff; padding: 20px; border-radius: 10px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
     .card h2 { margin-top: 0; font-size: 18px; border-bottom: 2px solid #e2e8f0; padding-bottom: 8px; }
     input, textarea, button { padding: 10px; font-size: 15px; border-radius: 6px; border: 1px solid #cbd5e1; box-sizing: border-box; }
-    input[type="text"] { width: 65%; }
     textarea { width: 100%; height: 95px; font-family: monospace; margin-bottom: 8px; }
     button { background: #2563eb; color: white; border: none; cursor: pointer; font-weight: bold; }
     button:hover { background: #1d4ed8; }
@@ -58,7 +56,7 @@
       <div class="card" style="margin-bottom:20px;">
         <h2>1A. Scan SFC Satuan & Barcode Palet</h2>
         <div class="status-box">
-          <div>Pallet ID Aktif: <strong id="activePalletCode" style="font-size:20px;">PLT-0001</strong></div>
+          <div>Pallet ID Aktif: <strong id="activePalletCode" style="font-size:20px;">Memuat...</strong></div>
           <div>Kapasitas Terisi: <span class="counter" id="batteryCount">0</span> / 120</div>
         </div>
 
@@ -131,10 +129,7 @@ SFC261126000103"></textarea>
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <h2 style="border:none; margin:0;">4. Monitoring Status Semua Palet</h2>
-      <div style="display:flex; gap:8px;">
-        <button class="btn-green" onclick="exportAllExcel()">Ekspor Semua Palet ke Excel (.xlsx)</button>
-        <button class="btn-red" onclick="resetAllData()" style="font-size:13px;">Reset Data</button>
-      </div>
+      <a href="/api/export"><button class="btn-green">Ekspor Semua Palet ke Excel (.xlsx)</button></a>
     </div>
     <div style="overflow-x:auto;">
       <table>
@@ -154,64 +149,9 @@ SFC261126000103"></textarea>
 </div>
 
 <script>
-  const STORAGE_KEY = 'battery_pallet_tracking_v1';
-  const MAX_CAPACITY = 120;
-
-  function formatDateTime(date = new Date()) {
-    const pad = n => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-  }
-
-  function generatePalletCode(num) {
-    return 'PLT-' + String(num).padStart(4, '0');
-  }
-
-  function getDatabase() {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.pallets) && parsed.pallets.length > 0) {
-          return parsed;
-        }
-      } catch (e) {}
-    }
-    const initialDb = {
-      nextNumber: 2,
-      activePalletCode: 'PLT-0001',
-      pallets: [
-        {
-          pallet_code: 'PLT-0001',
-          created_at: formatDateTime(),
-          closed: false,
-          items: []
-        }
-      ]
-    };
-    saveDatabase(initialDb);
-    return initialDb;
-  }
-
-  function saveDatabase(db) {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-  }
-
-  function getActiveCount(pallet) {
-    return pallet.items.filter(i => i.status === 'IN_PALLET').length;
-  }
-
-  function getPalletStatus(pallet) {
-    const activeCount = getActiveCount(pallet);
-    const hasBorrowed = pallet.items.some(i => i.status === 'BORROWED');
-    if (activeCount >= MAX_CAPACITY) return 'FULL';
-    if (hasBorrowed && pallet.closed) return 'SHORTAGE';
-    if (hasBorrowed && activeCount < MAX_CAPACITY && pallet.items.length >= MAX_CAPACITY) return 'SHORTAGE';
-    return 'ACTIVE';
-  }
-
   function renderBarcode(code) {
     const svg = document.getElementById('palletBarcode');
-    if (!svg) return;
+    if (!svg || !code || code === '-') return;
     if (typeof JsBarcode !== 'undefined') {
       JsBarcode('#palletBarcode', code, {
         format: 'CODE128',
@@ -226,45 +166,49 @@ SFC261126000103"></textarea>
     }
   }
 
-  function loadStatus() {
-    const db = getDatabase();
-    let activePallet = db.pallets.find(p => p.pallet_code === db.activePalletCode);
-    if (!activePallet) {
-      activePallet = db.pallets[db.pallets.length - 1];
-      db.activePalletCode = activePallet.pallet_code;
-      saveDatabase(db);
+  async function loadStatus() {
+    try {
+      const res = await fetch('/api/status');
+      const data = await res.json();
+
+      if (!data.success) {
+        document.getElementById('activePalletCode').textContent = 'Error DB';
+        showAlert('scanAlert', 'Gagal memuat database: ' + (data.message || 'Cek koneksi Turso di Vercel'), false);
+        return;
+      }
+
+      const code = data.activePallet.pallet_code;
+      document.getElementById('activePalletCode').textContent = code;
+      document.getElementById('batteryCount').textContent = data.count;
+      document.getElementById('printCountInfo').textContent = `Jumlah: ${data.count} / 120 Unit`;
+
+      renderBarcode(code);
+
+      const tbody = document.getElementById('palletTableBody');
+      tbody.innerHTML = '';
+
+      data.allPallets.forEach((p) => {
+        let badgeClass = 'bg-active';
+        if (p.status === 'FULL') badgeClass = 'bg-full';
+        if (p.status === 'SHORTAGE') badgeClass = 'bg-shortage';
+
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><strong>${p.pallet_code}</strong> ${p.pallet_code === code ? '<span style="font-size:11px;color:#2563eb;">(Aktif)</span>' : ''}</td>
+          <td>${p.count} / 120</td>
+          <td><span class="badge ${badgeClass}">${p.status}</span></td>
+          <td>${p.created_at}</td>
+          <td>
+            <button class="btn-dark" style="padding:5px 10px; font-size:12px; margin-right:5px;" onclick="quickView('${p.pallet_code}')">Lihat & Ubah Isi</button>
+            <a href="/api/export-pallet/${encodeURIComponent(p.pallet_code)}"><button class="btn-green" style="padding:5px 10px; font-size:12px;">Excel</button></a>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    } catch (err) {
+      document.getElementById('activePalletCode').textContent = 'Offline';
+      showAlert('scanAlert', 'Tidak dapat terhubung ke server API: ' + err.message, false);
     }
-
-    const activeCount = getActiveCount(activePallet);
-    document.getElementById('activePalletCode').textContent = activePallet.pallet_code;
-    document.getElementById('batteryCount').textContent = activeCount;
-    document.getElementById('printCountInfo').textContent = `Jumlah: ${activeCount} / ${MAX_CAPACITY} Unit`;
-
-    renderBarcode(activePallet.pallet_code);
-
-    const tbody = document.getElementById('palletTableBody');
-    tbody.innerHTML = '';
-
-    [...db.pallets].reverse().forEach(p => {
-      const count = getActiveCount(p);
-      const status = getPalletStatus(p);
-      let badgeClass = 'bg-active';
-      if (status === 'FULL') badgeClass = 'bg-full';
-      if (status === 'SHORTAGE') badgeClass = 'bg-shortage';
-
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td><strong>${p.pallet_code}</strong> ${p.pallet_code === db.activePalletCode ? '<span style="font-size:11px;color:#2563eb;">(Aktif)</span>' : ''}</td>
-        <td>${count} / ${MAX_CAPACITY}</td>
-        <td><span class="badge ${badgeClass}">${status}</span></td>
-        <td>${p.created_at}</td>
-        <td>
-          <button class="btn-dark" style="padding:5px 10px; font-size:12px; margin-right:5px;" onclick="quickView('${p.pallet_code}')">Lihat & Ubah Isi</button>
-          <button class="btn-green" style="padding:5px 10px; font-size:12px;" onclick="exportSinglePalletExcel('${p.pallet_code}')">Excel</button>
-        </td>
-      `;
-      tbody.appendChild(tr);
-    });
   }
 
   function showAlert(id, msg, isSuccess) {
@@ -273,90 +217,42 @@ SFC261126000103"></textarea>
     el.className = isSuccess ? 'alert alert-success' : 'alert alert-error';
   }
 
-  function ensureNextPalletIfFull(db, pallet) {
-    if (getActiveCount(pallet) >= MAX_CAPACITY) {
-      pallet.closed = true;
-      const newCode = generatePalletCode(db.nextNumber++);
-      db.pallets.push({
-        pallet_code: newCode,
-        created_at: formatDateTime(),
-        closed: false,
-        items: []
-      });
-      db.activePalletCode = newCode;
-      return newCode;
-    }
-    return null;
-  }
-
-  function isSfcExists(db, sfc) {
-    for (const p of db.pallets) {
-      const found = p.items.find(i => i.sfc.toUpperCase() === sfc.toUpperCase());
-      if (found) return { pallet_code: p.pallet_code, item: found };
-    }
-    return null;
-  }
-
-  function scanSFC() {
+  async function scanSFC() {
     const input = document.getElementById('sfcInput');
-    const sfc = input.value.trim().toUpperCase();
+    const sfc = input.value.trim();
     if (!sfc) {
       showAlert('scanAlert', 'Nomor SFC tidak boleh kosong!', false);
       return;
     }
 
-    const db = getDatabase();
-    const existing = isSfcExists(db, sfc);
-    if (existing) {
-      showAlert('scanAlert', `SFC ${sfc} sudah terdaftar di ${existing.pallet_code} (${existing.item.status})!`, false);
-      input.value = '';
+    try {
+      const res = await fetch('/api/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sfc })
+      });
+      const data = await res.json();
+      showAlert('scanAlert', data.message, data.success);
+      if (data.success) {
+        input.value = '';
+        await loadStatus();
+      }
       input.focus();
-      return;
+    } catch (err) {
+      showAlert('scanAlert', 'Gagal mengirim data: ' + err.message, false);
     }
-
-    const activePallet = db.pallets.find(p => p.pallet_code === db.activePalletCode);
-    activePallet.items.push({
-      sfc: sfc,
-      status: 'IN_PALLET',
-      division: '-',
-      scanned_at: formatDateTime(),
-      updated_at: '-'
-    });
-
-    const currentCode = activePallet.pallet_code;
-    const nextCode = ensureNextPalletIfFull(db, activePallet);
-    saveDatabase(db);
-    loadStatus();
-
-    if (nextCode) {
-      showAlert('scanAlert', `SFC ${sfc} masuk ke ${currentCode} (PENUH 120/120). Otomatis pindah ke palet baru: ${nextCode}!`, true);
-    } else {
-      showAlert('scanAlert', `Berhasil input SFC ${sfc} ke ${currentCode}.`, true);
-    }
-
-    input.value = '';
-    input.focus();
   }
 
-  function createNewPalletManual() {
-    const db = getDatabase();
-    const activePallet = db.pallets.find(p => p.pallet_code === db.activePalletCode);
-    if (getActiveCount(activePallet) === 0) {
-      showAlert('scanAlert', `Palet ${activePallet.pallet_code} masih kosong (0 unit), belum perlu membuat palet baru.`, false);
-      return;
+  async function createNewPalletManual() {
+    if (!confirm('Tutup palet aktif saat ini dan buat palet baru?')) return;
+    try {
+      const res = await fetch('/api/new-pallet', { method: 'POST' });
+      const data = await res.json();
+      showAlert('scanAlert', data.message, data.success);
+      if (data.success) await loadStatus();
+    } catch (err) {
+      showAlert('scanAlert', 'Error: ' + err.message, false);
     }
-    activePallet.closed = true;
-    const newCode = generatePalletCode(db.nextNumber++);
-    db.pallets.push({
-      pallet_code: newCode,
-      created_at: formatDateTime(),
-      closed: false,
-      items: []
-    });
-    db.activePalletCode = newCode;
-    saveDatabase(db);
-    loadStatus();
-    showAlert('scanAlert', `Palet sebelumnya ditutup. Palet aktif sekarang: ${newCode}.`, true);
   }
 
   function loadTxtFile(event) {
@@ -369,48 +265,37 @@ SFC261126000103"></textarea>
     reader.readAsText(file);
   }
 
-  function scanBulkSFC() {
+  async function scanBulkSFC() {
     const raw = document.getElementById('bulkSfcInput').value;
-    const lines = raw.split(/
-?
-/).map(s => s.trim().toUpperCase()).filter(Boolean);
-    if (lines.length === 0) {
+    const sfcs = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (sfcs.length === 0) {
       showAlert('bulkAlert', 'Daftar SFC masih kosong!', false);
       return;
     }
 
-    const db = getDatabase();
-    let added = 0;
-    let duplicates = 0;
-
-    for (const sfc of lines) {
-      if (isSfcExists(db, sfc)) {
-        duplicates++;
-        continue;
-      }
-      const activePallet = db.pallets.find(p => p.pallet_code === db.activePalletCode);
-      activePallet.items.push({
-        sfc: sfc,
-        status: 'IN_PALLET',
-        division: '-',
-        scanned_at: formatDateTime(),
-        updated_at: '-'
+    showAlert('bulkAlert', 'Sedang memproses ' + sfcs.length + ' SFC ke database...', true);
+    try {
+      const res = await fetch('/api/scan-bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sfcs })
       });
-      ensureNextPalletIfFull(db, activePallet);
-      added++;
+      const data = await res.json();
+      showAlert('bulkAlert', data.message, data.success);
+      if (data.success) {
+        document.getElementById('bulkSfcInput').value = '';
+        document.getElementById('txtFileInput').value = '';
+        await loadStatus();
+      }
+    } catch (err) {
+      showAlert('bulkAlert', 'Gagal input massal: ' + err.message, false);
     }
-
-    saveDatabase(db);
-    loadStatus();
-    document.getElementById('bulkSfcInput').value = '';
-    document.getElementById('txtFileInput').value = '';
-    showAlert('bulkAlert', `Selesai! ${added} SFC berhasil masuk, ${duplicates} duplikat dilewati.`, true);
   }
 
-  function borrowBattery() {
+  async function borrowBattery() {
     const sfcInput = document.getElementById('borrowSfc');
     const divInput = document.getElementById('borrowDivision');
-    const sfc = sfcInput.value.trim().toUpperCase();
+    const sfc = sfcInput.value.trim();
     const division = divInput.value.trim();
 
     if (!sfc || !division) {
@@ -418,53 +303,57 @@ SFC261126000103"></textarea>
       return;
     }
 
-    const db = getDatabase();
-    const found = isSfcExists(db, sfc);
-    if (!found) {
-      showAlert('borrowAlert', `SFC ${sfc} tidak ditemukan di palet manapun!`, false);
-      return;
+    try {
+      const res = await fetch('/api/borrow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sfc, division })
+      });
+      const data = await res.json();
+      showAlert('borrowAlert', data.message, data.success);
+      if (data.success) {
+        sfcInput.value = '';
+        await loadStatus();
+      }
+      sfcInput.focus();
+    } catch (err) {
+      showAlert('borrowAlert', 'Gagal mencatat peminjaman: ' + err.message, false);
     }
-    if (found.item.status === 'BORROWED') {
-      showAlert('borrowAlert', `SFC ${sfc} sedang dipinjam oleh ${found.item.division}!`, false);
-      return;
-    }
-
-    found.item.status = 'BORROWED';
-    found.item.division = division;
-    found.item.updated_at = formatDateTime();
-
-    saveDatabase(db);
-    loadStatus();
-    showAlert('borrowAlert', `SFC ${sfc} (dari ${found.pallet_code}) dicatat keluar ke divisi ${division}.`, true);
-    sfcInput.value = '';
-    sfcInput.focus();
   }
 
-  function returnBattery(palletCode, sfc) {
-    const db = getDatabase();
-    const pallet = db.pallets.find(p => p.pallet_code === palletCode);
-    if (!pallet) return;
-    const item = pallet.items.find(i => i.sfc === sfc);
-    if (!item) return;
-
-    item.status = 'IN_PALLET';
-    item.division = '-';
-    item.updated_at = formatDateTime();
-
-    saveDatabase(db);
-    loadStatus();
-    searchPallet(false, palletCode);
+  async function returnBattery(palletCode, sfc) {
+    try {
+      const res = await fetch('/api/return', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sfc })
+      });
+      const data = await res.json();
+      if (data.success) {
+        await loadStatus();
+        await searchPallet(false, palletCode);
+      } else {
+        alert(data.message);
+      }
+    } catch (err) {
+      alert('Error: ' + err.message);
+    }
   }
 
-  function removeBattery(palletCode, sfc) {
+  async function removeBattery(palletCode, sfc) {
     if (!confirm(`Hapus SFC ${sfc} dari ${palletCode}?`)) return;
-    const db = getDatabase();
-    const pallet = db.pallets.find(p => p.pallet_code === palletCode);
-    if (!pallet) return;
-    pallet.items = pallet.items.filter(i => i.sfc !== sfc);
-    saveDatabase(db);
-    loadStatus();
-    searchPallet(false, palletCode);
+    try {
+      const res = await fetch('/api/battery/' + encodeURIComponent(sfc), { method: 'DELETE' });
+      const data = await res.json();
+      if (data.success) {
+        await loadStatus();
+        await searchPallet(false, palletCode);
+      } else {
+        alert(data.message);
+      }
+    } catch (err) {
+      alert('Error: ' + err.message);
+    }
   }
 
   function quickView(palletCode) {
@@ -473,7 +362,7 @@ SFC261126000103"></textarea>
     document.getElementById('searchPalletInput').scrollIntoView({ behavior: 'smooth' });
   }
 
-  function searchPallet(triggerDownload, overrideCode = null) {
+  async function searchPallet(triggerDownload, overrideCode = null) {
     const code = (overrideCode || document.getElementById('searchPalletInput').value).trim().toUpperCase();
     const resultDiv = document.getElementById('palletDetailResult');
     if (!code) {
@@ -481,147 +370,65 @@ SFC261126000103"></textarea>
       return;
     }
 
-    const db = getDatabase();
-    const pallet = db.pallets.find(p => p.pallet_code.toUpperCase() === code);
-    if (!pallet) {
-      resultDiv.innerHTML = `<div class="alert alert-error">Palet <strong>${code}</strong> tidak ditemukan.</div>`;
-      return;
-    }
+    try {
+      const res = await fetch('/api/pallet/' + encodeURIComponent(code));
+      const data = await res.json();
 
-    const activeCount = getActiveCount(pallet);
-    const status = getPalletStatus(pallet);
+      if (!data.success) {
+        resultDiv.innerHTML = `<div class="alert alert-error">${data.message}</div>`;
+        return;
+      }
 
-    let rowsHtml = '';
-    if (pallet.items.length === 0) {
-      rowsHtml = '<tr><td colspan="5" style="text-align:center;">Belum ada baterai di palet ini.</td></tr>';
-    } else {
-      pallet.items.forEach((item, idx) => {
-        const isBorrowed = item.status === 'BORROWED';
-        rowsHtml += `
-          <tr>
-            <td>${idx + 1}</td>
-            <td><code>${item.sfc}</code></td>
-            <td><span class="badge ${isBorrowed ? 'bg-borrowed' : 'bg-full'}">${item.status}</span></td>
-            <td>${item.division}</td>
-            <td>
-              ${isBorrowed ? `<button class="btn-green" style="padding:3px 7px; font-size:11px;" onclick="returnBattery('${pallet.pallet_code}', '${item.sfc}')">Kembalikan</button>` : ''}
-              <button class="btn-red" style="padding:3px 7px; font-size:11px;" onclick="removeBattery('${pallet.pallet_code}', '${item.sfc}')">Hapus</button>
-            </td>
-          </tr>
-        `;
-      });
-    }
-
-    resultDiv.innerHTML = `
-      <div style="background:#f8fafc; padding:10px; border-radius:6px; border:1px solid #cbd5e1; margin-bottom:8px;">
-        <strong>${pallet.pallet_code}</strong> | Terisi: <strong>${activeCount}/${MAX_CAPACITY}</strong> | Status: <strong>${status}</strong>
-        <button class="btn-green" style="float:right; padding:4px 8px; font-size:12px;" onclick="exportSinglePalletExcel('${pallet.pallet_code}')">Download Excel</button>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>No</th>
-            <th>Nomor SFC</th>
-            <th>Status</th>
-            <th>Divisi</th>
-            <th>Aksi</th>
-          </tr>
-        </thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-    `;
-
-    const autoCheck = document.getElementById('autoDownloadCheck').checked;
-    if (triggerDownload && autoCheck) {
-      exportSinglePalletExcel(pallet.pallet_code);
-    }
-  }
-
-  function exportSinglePalletExcel(palletCode) {
-    const db = getDatabase();
-    const pallet = db.pallets.find(p => p.pallet_code === palletCode);
-    if (!pallet) return;
-
-    const rows = pallet.items.map((item, index) => ({
-      'No': index + 1,
-      'Pallet ID': pallet.pallet_code,
-      'Nomor SFC': item.sfc,
-      'Status': item.status,
-      'Divisi Peminjam': item.division,
-      'Waktu Scan Masuk': item.scanned_at,
-      'Update Terakhir': item.updated_at
-    }));
-
-    if (rows.length === 0) {
-      rows.push({
-        'No': 1,
-        'Pallet ID': pallet.pallet_code,
-        'Nomor SFC': '(Kosong)',
-        'Status': '-',
-        'Divisi Peminjam': '-',
-        'Waktu Scan Masuk': pallet.created_at,
-        'Update Terakhir': '-'
-      });
-    }
-
-    if (typeof XLSX === 'undefined') {
-      alert('Library Excel belum siap, periksa koneksi internet Anda.');
-      return;
-    }
-
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(rows);
-    XLSX.utils.book_append_sheet(wb, ws, pallet.pallet_code);
-    XLSX.writeFile(wb, `${pallet.pallet_code}_Tracking.xlsx`);
-  }
-
-  function exportAllExcel() {
-    const db = getDatabase();
-    if (typeof XLSX === 'undefined') {
-      alert('Library Excel belum siap, periksa koneksi internet Anda.');
-      return;
-    }
-
-    const summaryRows = db.pallets.map(p => ({
-      'Pallet ID': p.pallet_code,
-      'Jumlah Aktif': getActiveCount(p),
-      'Total Tercatat': p.items.length,
-      'Status Palet': getPalletStatus(p),
-      'Waktu Dibuat': p.created_at
-    }));
-
-    const detailRows = [];
-    db.pallets.forEach(p => {
-      p.items.forEach((item, idx) => {
-        detailRows.push({
-          'Pallet ID': p.pallet_code,
-          'No': idx + 1,
-          'Nomor SFC': item.sfc,
-          'Status': item.status,
-          'Divisi Peminjam': item.division,
-          'Waktu Scan Masuk': item.scanned_at,
-          'Update Terakhir': item.updated_at
+      const p = data.pallet;
+      let rowsHtml = '';
+      if (data.items.length === 0) {
+        rowsHtml = '<tr><td colspan="5" style="text-align:center;">Belum ada baterai di palet ini.</td></tr>';
+      } else {
+        data.items.forEach((item, idx) => {
+          const isBorrowed = item.status === 'BORROWED';
+          rowsHtml += `
+            <tr>
+              <td>${idx + 1}</td>
+              <td><code>${item.sfc}</code></td>
+              <td><span class="badge ${isBorrowed ? 'bg-borrowed' : 'bg-full'}">${item.status}</span></td>
+              <td>${item.division}</td>
+              <td>
+                ${isBorrowed ? `<button class="btn-green" style="padding:3px 7px; font-size:11px;" onclick="returnBattery('${p.pallet_code}', '${item.sfc}')">Kembalikan</button>` : ''}
+                <button class="btn-red" style="padding:3px 7px; font-size:11px;" onclick="removeBattery('${p.pallet_code}', '${item.sfc}')">Hapus</button>
+              </td>
+            </tr>
+          `;
         });
-      });
-    });
+      }
 
-    const wb = XLSX.utils.book_new();
-    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
-    const wsDetail = XLSX.utils.json_to_sheet(detailRows.length ? detailRows : [{ Info: 'Belum ada data SFC' }]);
-    XLSX.utils.book_append_sheet(wb, wsSummary, 'Ringkasan_Palet');
-    XLSX.utils.book_append_sheet(wb, wsDetail, 'Detail_Semua_SFC');
-    XLSX.writeFile(wb, `Semua_Palet_Baterai_${new Date().toISOString().slice(0,10)}.xlsx`);
+      resultDiv.innerHTML = `
+        <div style="background:#f8fafc; padding:10px; border-radius:6px; border:1px solid #cbd5e1; margin-bottom:8px;">
+          <strong>${p.pallet_code}</strong> | Terisi: <strong>${data.activeCount}/120</strong> | Status: <strong>${p.status}</strong>
+          <a href="/api/export-pallet/${encodeURIComponent(p.pallet_code)}"><button class="btn-green" style="float:right; padding:4px 8px; font-size:12px;">Download Excel</button></a>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>No</th>
+              <th>Nomor SFC</th>
+              <th>Status</th>
+              <th>Divisi</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      `;
+
+      const autoCheck = document.getElementById('autoDownloadCheck').checked;
+      if (triggerDownload && autoCheck) {
+        window.location.href = '/api/export-pallet/' + encodeURIComponent(p.pallet_code);
+      }
+    } catch (err) {
+      resultDiv.innerHTML = `<div class="alert alert-error">Gagal mengambil data palet: ${err.message}</div>`;
+    }
   }
 
-  function resetAllData() {
-    if (!confirm('Yakin ingin menghapus SEMUA data palet dan mereset ke PLT-0001? Pastikan sudah export Excel dulu!')) return;
-    localStorage.removeItem(STORAGE_KEY);
-    document.getElementById('palletDetailResult').innerHTML = '';
-    loadStatus();
-    showAlert('scanAlert', 'Semua data berhasil direset ke PLT-0001.', true);
-  }
-
-  // Dukungan tombol Enter untuk scanner barcode
   document.getElementById('sfcInput').addEventListener('keypress', e => {
     if (e.key === 'Enter') { e.preventDefault(); scanSFC(); }
   });
