@@ -7,7 +7,7 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Koneksi Turso Database (Mode Web/HTTP agar 100% stabil di Vercel Serverless)
+// Koneksi Turso Database (Mode Web/HTTP)
 function getDB() {
   const url = process.env.TURSO_DATABASE_URL;
   if (!url) {
@@ -340,7 +340,7 @@ app.get('/api/export/:palletId', async (req, res) => {
   }
 });
 
-// 11. Render Langsung Halaman Web
+// 11. Render Langsung Halaman Web (Client-Side Safe Script)
 const htmlPage = `<!DOCTYPE html>
 <html lang="id">
 <head>
