@@ -62,7 +62,6 @@ const HTML_PAGE = `<!DOCTYPE html>
 
   <div class="grid">
     <div>
-      <!-- 1A. SCAN SATUAN -->
       <div class="card" style="margin-bottom:20px;">
         <h2>1A. Scan SFC Satuan & Barcode Palet</h2>
         <div class="status-box">
@@ -87,7 +86,6 @@ const HTML_PAGE = `<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- 1B. INPUT MASSAL -->
       <div class="card">
         <h2>1B. Input Massal dari Notepad (120 SFC Sekaligus)</h2>
         <div style="margin-bottom:8px; font-size:13px; color:#475569;">
@@ -104,7 +102,6 @@ SFC261126000103"></textarea>
     </div>
 
     <div>
-      <!-- 2. PEMINJAMAN -->
       <div class="card" style="margin-bottom:20px;">
         <h2>2. Peminjaman / Keluar ke Divisi Lain</h2>
         <div style="display:flex; gap:8px; margin-bottom:8px;">
@@ -115,7 +112,6 @@ SFC261126000103"></textarea>
         <div id="borrowAlert" class="alert"></div>
       </div>
 
-      <!-- 3. SCAN 1 BARCODE PALET -->
       <div class="card">
         <h2>3. Scan 1 Barcode Palet (Otomatis Download Excel & Lihat Isi)</h2>
         <div style="margin-bottom:8px; font-size:13px; color:#475569;">
@@ -135,7 +131,6 @@ SFC261126000103"></textarea>
     </div>
   </div>
 
-  <!-- 4. MONITORING -->
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <h2 style="border:none; margin:0;">4. Monitoring Status Semua Palet</h2>
@@ -473,6 +468,7 @@ function getDb() {
 }
 
 let dbInitialized = false;
+let hasLegacyPalletId = false;
 
 async function ensureColumns(db, tableName, columnsDef) {
   const info = await db.execute(`PRAGMA table_info(${tableName})`);
@@ -482,6 +478,7 @@ async function ensureColumns(db, tableName, columnsDef) {
       await db.execute(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colType}`);
     }
   }
+  return existingCols;
 }
 
 async function initDb() {
@@ -509,14 +506,13 @@ async function initDb() {
     )
   `);
 
-  // Migrasi otomatis jika tabel lama di Turso memiliki skema berbeda (misal belum ada kolom pallet_code)
-  await ensureColumns(db, 'pallets', [
+  const palColsSet = await ensureColumns(db, 'pallets', [
     ['pallet_code', 'TEXT'],
     ['status', "TEXT DEFAULT 'ACTIVE'"],
     ['created_at', 'TEXT']
   ]);
 
-  await ensureColumns(db, 'batteries', [
+  const batColsSet = await ensureColumns(db, 'batteries', [
     ['sfc', 'TEXT'],
     ['pallet_code', 'TEXT'],
     ['status', "TEXT DEFAULT 'IN_PALLET'"],
@@ -525,18 +521,15 @@ async function initDb() {
     ['updated_at', "TEXT DEFAULT '-'"]
   ]);
 
-  // Jika tabel pallets lama memakai nama kolom 'code' atau 'pallet_id', salin ke pallet_code
-  const palInfo = await db.execute(`PRAGMA table_info(pallets)`);
-  const palCols = palInfo.rows.map((r) => String(r.name));
-  if (palCols.includes('code')) {
+  hasLegacyPalletId = batColsSet.has('pallet_id');
+
+  if (palColsSet.has('code')) {
     await db.execute(`UPDATE pallets SET pallet_code = code WHERE pallet_code IS NULL OR pallet_code = ''`);
-  } else if (palCols.includes('pallet_id')) {
+  } else if (palColsSet.has('pallet_id')) {
     await db.execute(`UPDATE pallets SET pallet_code = pallet_id WHERE pallet_code IS NULL OR pallet_code = ''`);
   }
 
-  const batInfo = await db.execute(`PRAGMA table_info(batteries)`);
-  const batCols = batInfo.rows.map((r) => String(r.name));
-  if (batCols.includes('pallet_id') && batCols.includes('pallet_code')) {
+  if (hasLegacyPalletId) {
     await db.execute(`
       UPDATE batteries
       SET pallet_code = (SELECT p.pallet_code FROM pallets p WHERE p.id = batteries.pallet_id)
@@ -554,6 +547,20 @@ async function initDb() {
   }
 
   dbInitialized = true;
+}
+
+async function insertBatteryRow(db, sfc, activePallet, now) {
+  if (hasLegacyPalletId) {
+    await db.execute({
+      sql: `INSERT INTO batteries (sfc, pallet_id, pallet_code, status, division, scanned_at, updated_at) VALUES (?, ?, ?, 'IN_PALLET', '-', ?, '-')`,
+      args: [sfc, activePallet.id, activePallet.pallet_code, now],
+    });
+  } else {
+    await db.execute({
+      sql: `INSERT INTO batteries (sfc, pallet_code, status, division, scanned_at, updated_at) VALUES (?, ?, 'IN_PALLET', '-', ?, '-')`,
+      args: [sfc, activePallet.pallet_code, now],
+    });
+  }
 }
 
 function getNowString() {
@@ -709,10 +716,7 @@ app.post('/api/scan', async (req, res) => {
     const activePallet = await getOrCreateActivePallet(db);
     const now = getNowString();
 
-    await db.execute({
-      sql: `INSERT INTO batteries (sfc, pallet_code, status, division, scanned_at, updated_at) VALUES (?, ?, 'IN_PALLET', '-', ?, '-')`,
-      args: [sfc, activePallet.pallet_code, now],
-    });
+    await insertBatteryRow(db, sfc, activePallet, now);
 
     await syncPalletStatus(db, activePallet.pallet_code);
     const nextActive = await getOrCreateActivePallet(db);
@@ -755,10 +759,7 @@ app.post('/api/scan-bulk', async (req, res) => {
       const activePallet = await getOrCreateActivePallet(db);
       const now = getNowString();
 
-      await db.execute({
-        sql: `INSERT INTO batteries (sfc, pallet_code, status, division, scanned_at, updated_at) VALUES (?, ?, 'IN_PALLET', '-', ?, '-')`,
-        args: [sfc, activePallet.pallet_code, now],
-      });
+      await insertBatteryRow(db, sfc, activePallet, now);
 
       await syncPalletStatus(db, activePallet.pallet_code);
       added++;
