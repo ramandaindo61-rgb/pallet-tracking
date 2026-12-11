@@ -1,458 +1,608 @@
 const express = require('express');
+const path = require('path');
 const { createClient } = require('@libsql/client');
 const ExcelJS = require('exceljs');
-const path = require('path');
 
 const app = express();
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true }));
 
-// Koneksi ke Database Cloud Turso (via Environment Variables di Vercel)
-const db = createClient({
-  url: process.env.TURSO_DATABASE_URL,
-  authToken: process.env.TURSO_AUTH_TOKEN,
-});
-
-app.use(express.json({ limit: '10mb' }));
+// Sajikan file statis dari folder public atau root
+app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.static(__dirname));
 
-// Route utama agar Vercel langsung menampilkan index.html (mengatasi Cannot GET /)
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'index.html'));
-});
+const MAX_CAPACITY = 120;
 
-// Inisialisasi tabel di database Turso
-let isInitialized = false;
-async function initDB() {
-  if (isInitialized) return;
-  await db.executeMultiple(`
+// Inisialisasi koneksi Turso (@libsql/client)
+function getDb() {
+  const url = process.env.TURSO_DATABASE_URL;
+  const authToken = process.env.TURSO_AUTH_TOKEN;
+
+  if (!url) {
+    throw new Error('TURSO_DATABASE_URL belum diatur di Environment Variables!');
+  }
+
+  return createClient({
+    url,
+    authToken,
+  });
+}
+
+let dbInitialized = false;
+
+async function initDb() {
+  if (dbInitialized) return;
+  const db = getDb();
+
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS pallets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       pallet_code TEXT UNIQUE NOT NULL,
-      status TEXT DEFAULT 'ACTIVE',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      created_at TEXT NOT NULL
+    )
+  `);
 
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS batteries (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sfc TEXT UNIQUE NOT NULL,
-      pallet_id INTEGER NOT NULL,
-      status TEXT DEFAULT 'IN_PALLET',
-      borrowed_by TEXT DEFAULT NULL,
-      scanned_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (pallet_id) REFERENCES pallets(id)
-    );
+      pallet_code TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'IN_PALLET',
+      division TEXT DEFAULT '-',
+      scanned_at TEXT NOT NULL,
+      updated_at TEXT DEFAULT '-'
+    )
   `);
-  isInitialized = true;
+
+  // Pastikan minimal ada 1 palet aktif (PLT-0001)
+  const existing = await db.execute(`SELECT * FROM pallets ORDER BY id DESC LIMIT 1`);
+  if (existing.rows.length === 0) {
+    const now = getNowString();
+    await db.execute({
+      sql: `INSERT INTO pallets (pallet_code, status, created_at) VALUES (?, 'ACTIVE', ?)`,
+      args: ['PLT-0001', now],
+    });
+  }
+
+  dbInitialized = true;
 }
 
-// Middleware agar database dipastikan siap sebelum memproses API
+function getNowString() {
+  const d = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatPalletCode(num) {
+  return 'PLT-' + String(num).padStart(4, '0');
+}
+
+async function getOrCreateActivePallet(db) {
+  const activeRes = await db.execute(`SELECT * FROM pallets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1`);
+  if (activeRes.rows.length > 0) {
+    return activeRes.rows[0];
+  }
+
+  const lastRes = await db.execute(`SELECT * FROM pallets ORDER BY id DESC LIMIT 1`);
+  let nextNum = 1;
+  if (lastRes.rows.length > 0) {
+    const match = String(lastRes.rows[0].pallet_code).match(/(\d+)$/);
+    if (match) nextNum = parseInt(match[1], 10) + 1;
+  }
+
+  const newCode = formatPalletCode(nextNum);
+  const now = getNowString();
+  await db.execute({
+    sql: `INSERT INTO pallets (pallet_code, status, created_at) VALUES (?, 'ACTIVE', ?)`,
+    args: [newCode, now],
+  });
+
+  const created = await db.execute({
+    sql: `SELECT * FROM pallets WHERE pallet_code = ?`,
+    args: [newCode],
+  });
+  return created.rows[0];
+}
+
+async function syncPalletStatus(db, palletCode) {
+  const countRes = await db.execute({
+    sql: `SELECT COUNT(*) as cnt FROM batteries WHERE pallet_code = ? AND status = 'IN_PALLET'`,
+    args: [palletCode],
+  });
+  const totalRes = await db.execute({
+    sql: `SELECT COUNT(*) as total FROM batteries WHERE pallet_code = ?`,
+    args: [palletCode],
+  });
+  const borrowedRes = await db.execute({
+    sql: `SELECT COUNT(*) as bcnt FROM batteries WHERE pallet_code = ? AND status = 'BORROWED'`,
+    args: [palletCode],
+  });
+
+  const palletRes = await db.execute({
+    sql: `SELECT * FROM pallets WHERE pallet_code = ?`,
+    args: [palletCode],
+  });
+  if (palletRes.rows.length === 0) return;
+
+  const activeCount = Number(countRes.rows[0].cnt || 0);
+  const totalCount = Number(totalRes.rows[0].total || 0);
+  const borrowedCount = Number(borrowedRes.rows[0].bcnt || 0);
+  const currentStatus = palletRes.rows[0].status;
+
+  let newStatus = currentStatus;
+  if (activeCount >= MAX_CAPACITY) {
+    newStatus = 'FULL';
+  } else if (borrowedCount > 0 && (currentStatus === 'FULL' || currentStatus === 'SHORTAGE' || totalCount >= MAX_CAPACITY)) {
+    newStatus = 'SHORTAGE';
+  } else if (currentStatus !== 'ACTIVE' && activeCount < MAX_CAPACITY && borrowedCount === 0) {
+    newStatus = 'FULL';
+  }
+
+  if (newStatus !== currentStatus) {
+    await db.execute({
+      sql: `UPDATE pallets SET status = ? WHERE pallet_code = ?`,
+      args: [newStatus, palletCode],
+    });
+  }
+
+  if (activeCount >= MAX_CAPACITY) {
+    await getOrCreateActivePallet(db);
+  }
+}
+
+// Middleware memastikan tabel siap
 app.use('/api', async (req, res, next) => {
   try {
-    await initDB();
+    await initDb();
     next();
   } catch (err) {
-    console.error('Database Error:', err);
-    res.status(500).json({ error: 'Gagal terhubung ke database Turso. Cek TURSO_DATABASE_URL dan TURSO_AUTH_TOKEN.' });
+    console.error('DB Init Error:', err);
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
-async function getOrCreateActivePallet() {
-  const res = await db.execute("SELECT * FROM pallets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1");
-  let pallet = res.rows[0];
-  if (!pallet) {
-    const lastRes = await db.execute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
-    const lastPallet = lastRes.rows[0];
-    const nextNum = (lastPallet ? Number(lastPallet.id) + 1 : 1).toString().padStart(4, '0');
-    const newCode = `PLT-${nextNum}`;
-    const info = await db.execute({
-      sql: "INSERT INTO pallets (pallet_code, status) VALUES (?, 'ACTIVE')",
-      args: [newCode]
-    });
-    const newRes = await db.execute({
-      sql: "SELECT * FROM pallets WHERE id = ?",
-      args: [Number(info.lastInsertRowid)]
-    });
-    pallet = newRes.rows[0];
-  }
-  return pallet;
-}
-
+// 1. GET Status Utama & Semua Palet
 app.get('/api/status', async (req, res) => {
   try {
-    const activePallet = await getOrCreateActivePallet();
-    const batRes = await db.execute({
-      sql: "SELECT * FROM batteries WHERE pallet_id = ? AND status = 'IN_PALLET' ORDER BY id DESC",
-      args: [Number(activePallet.id)]
+    const db = getDb();
+    const activePallet = await getOrCreateActivePallet(db);
+
+    const activeCountRes = await db.execute({
+      sql: `SELECT COUNT(*) as cnt FROM batteries WHERE pallet_code = ? AND status = 'IN_PALLET'`,
+      args: [activePallet.pallet_code],
     });
-    const allRes = await db.execute(`
-      SELECT p.*, 
-        (SELECT COUNT(*) FROM batteries b WHERE b.pallet_id = p.id AND b.status = 'IN_PALLET') as count
-      FROM pallets p ORDER BY p.id DESC
+    const count = Number(activeCountRes.rows[0].cnt || 0);
+
+    const allPalletsRes = await db.execute(`
+      SELECT p.pallet_code, p.status, p.created_at,
+             COALESCE(SUM(CASE WHEN b.status = 'IN_PALLET' THEN 1 ELSE 0 END), 0) as count
+      FROM pallets p
+      LEFT JOIN batteries b ON p.pallet_code = b.pallet_code
+      GROUP BY p.id, p.pallet_code, p.status, p.created_at
+      ORDER BY p.id DESC
     `);
 
     res.json({
+      success: true,
       activePallet,
-      count: batRes.rows.length,
-      batteries: batRes.rows,
-      allPallets: allRes.rows
+      count,
+      allPallets: allPalletsRes.rows.map((r) => ({
+        pallet_code: r.pallet_code,
+        status: r.status,
+        created_at: r.created_at,
+        count: Number(r.count || 0),
+      })),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
+// 2. POST Scan SFC Satuan
 app.post('/api/scan', async (req, res) => {
   try {
-    const sfc = (req.body.sfc || '').trim().toUpperCase();
-    if (!sfc) return res.status(400).json({ error: 'Nomor SFC tidak boleh kosong!' });
+    const sfc = String(req.body.sfc || '').trim().toUpperCase();
+    if (!sfc) {
+      return res.status(400).json({ success: false, message: 'Nomor SFC tidak boleh kosong!' });
+    }
 
-    const exRes = await db.execute({
-      sql: `SELECT b.*, p.pallet_code FROM batteries b 
-            JOIN pallets p ON b.pallet_id = p.id 
-            WHERE b.sfc = ?`,
-      args: [sfc]
+    const db = getDb();
+    const dupRes = await db.execute({
+      sql: `SELECT * FROM batteries WHERE sfc = ?`,
+      args: [sfc],
     });
-    const existing = exRes.rows[0];
-
-    if (existing) {
+    if (dupRes.rows.length > 0) {
+      const existing = dupRes.rows[0];
       return res.status(400).json({
-        error: `SFC GANDA! Nomor ${sfc} sudah terdaftar di ${existing.pallet_code} (Status: ${existing.status}).`
+        success: false,
+        message: `SFC ${sfc} sudah terdaftar di ${existing.pallet_code} (${existing.status})!`,
       });
     }
 
-    let activePallet = await getOrCreateActivePallet();
-    const countRes = await db.execute({
-      sql: "SELECT COUNT(*) as total FROM batteries WHERE pallet_id = ? AND status = 'IN_PALLET'",
-      args: [Number(activePallet.id)]
-    });
-    const currentCount = Number(countRes.rows[0].total);
-
-    if (currentCount >= 120) {
-      await db.execute({
-        sql: "UPDATE pallets SET status = 'FULL' WHERE id = ?",
-        args: [Number(activePallet.id)]
-      });
-      activePallet = await getOrCreateActivePallet();
-    }
+    const activePallet = await getOrCreateActivePallet(db);
+    const now = getNowString();
 
     await db.execute({
-      sql: "INSERT INTO batteries (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
-      args: [sfc, Number(activePallet.id)]
+      sql: `INSERT INTO batteries (sfc, pallet_code, status, division, scanned_at, updated_at) VALUES (?, ?, 'IN_PALLET', '-', ?, '-')`,
+      args: [sfc, activePallet.pallet_code, now],
     });
 
-    const newCountRes = await db.execute({
-      sql: "SELECT COUNT(*) as total FROM batteries WHERE pallet_id = ? AND status = 'IN_PALLET'",
-      args: [Number(activePallet.id)]
+    await syncPalletStatus(db, activePallet.pallet_code);
+    const nextActive = await getOrCreateActivePallet(db);
+
+    const switched = nextActive.pallet_code !== activePallet.pallet_code;
+    res.json({
+      success: true,
+      message: switched
+        ? `SFC ${sfc} masuk ke ${activePallet.pallet_code} (PENUH 120/120). Otomatis pindah ke ${nextActive.pallet_code}!`
+        : `Berhasil input SFC ${sfc} ke ${activePallet.pallet_code}.`,
     });
-    const newCount = Number(newCountRes.rows[0].total);
-
-    let message = `SFC ${sfc} berhasil masuk ke ${activePallet.pallet_code} (${newCount}/120).`;
-    if (newCount >= 120) {
-      await db.execute({
-        sql: "UPDATE pallets SET status = 'FULL' WHERE id = ?",
-        args: [Number(activePallet.id)]
-      });
-      message = `Palet ${activePallet.pallet_code} PENUH (120/120)! Sistem otomatis menyiapkan palet baru.`;
-    }
-
-    res.json({ success: true, message, pallet_code: activePallet.pallet_code, count: newCount });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
+// 3. POST Input Massal SFC
 app.post('/api/scan-bulk', async (req, res) => {
   try {
-    const rawText = req.body.sfcs || '';
-    const list = rawText
-      .split(/[\r\n,;\t\s]+/)
-      .map(s => s.trim().toUpperCase())
-      .filter(s => s.length > 0);
+    const sfcs = Array.isArray(req.body.sfcs) ? req.body.sfcs : [];
+    const cleaned = [...new Set(sfcs.map((s) => String(s).trim().toUpperCase()).filter(Boolean))];
 
-    if (list.length === 0) {
-      return res.status(400).json({ error: 'Daftar SFC kosong! Masukkan minimal 1 kode SFC.' });
+    if (cleaned.length === 0) {
+      return res.status(400).json({ success: false, message: 'Daftar SFC kosong!' });
     }
 
-    let successCount = 0;
-    let duplicates = [];
+    const db = getDb();
+    let added = 0;
+    let duplicates = 0;
 
-    for (const sfc of list) {
-      const checkRes = await db.execute({
-        sql: "SELECT sfc FROM batteries WHERE sfc = ?",
-        args: [sfc]
+    for (const sfc of cleaned) {
+      const dupRes = await db.execute({
+        sql: `SELECT id FROM batteries WHERE sfc = ?`,
+        args: [sfc],
       });
-      if (checkRes.rows.length > 0) {
-        duplicates.push(sfc);
+      if (dupRes.rows.length > 0) {
+        duplicates++;
         continue;
       }
 
-      let activePallet = await getOrCreateActivePallet();
-      const countRes = await db.execute({
-        sql: "SELECT COUNT(*) as total FROM batteries WHERE pallet_id = ? AND status = 'IN_PALLET'",
-        args: [Number(activePallet.id)]
-      });
-      let currentCount = Number(countRes.rows[0].total);
-
-      if (currentCount >= 120) {
-        await db.execute({
-          sql: "UPDATE pallets SET status = 'FULL' WHERE id = ?",
-          args: [Number(activePallet.id)]
-        });
-        activePallet = await getOrCreateActivePallet();
-      }
+      const activePallet = await getOrCreateActivePallet(db);
+      const now = getNowString();
 
       await db.execute({
-        sql: "INSERT INTO batteries (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
-        args: [sfc, Number(activePallet.id)]
+        sql: `INSERT INTO batteries (sfc, pallet_code, status, division, scanned_at, updated_at) VALUES (?, ?, 'IN_PALLET', '-', ?, '-')`,
+        args: [sfc, activePallet.pallet_code, now],
       });
-      successCount++;
 
-      const newCountRes = await db.execute({
-        sql: "SELECT COUNT(*) as total FROM batteries WHERE pallet_id = ? AND status = 'IN_PALLET'",
-        args: [Number(activePallet.id)]
-      });
-      if (Number(newCountRes.rows[0].total) >= 120) {
-        await db.execute({
-          sql: "UPDATE pallets SET status = 'FULL' WHERE id = ?",
-          args: [Number(activePallet.id)]
-        });
-      }
+      await syncPalletStatus(db, activePallet.pallet_code);
+      added++;
     }
 
     res.json({
       success: true,
-      message: `Berhasil masuk: ${successCount} SFC. Ditolak (Ganda): ${duplicates.length} SFC.`,
-      duplicates
+      message: `Selesai! ${added} SFC berhasil masuk, ${duplicates} duplikat dilewati.`,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
-app.post('/api/borrow', async (req, res) => {
+// 4. POST Tutup Palet Manual & Buat Baru
+app.post('/api/new-pallet', async (req, res) => {
   try {
-    const sfc = (req.body.sfc || '').trim().toUpperCase();
-    const division = (req.body.division || '').trim();
-
-    if (!sfc || !division) return res.status(400).json({ error: 'SFC dan Nama Divisi wajib diisi!' });
-
-    const batRes = await db.execute({
-      sql: `SELECT b.*, p.pallet_code FROM batteries b 
-            JOIN pallets p ON b.pallet_id = p.id 
-            WHERE b.sfc = ?`,
-      args: [sfc]
-    });
-    const battery = batRes.rows[0];
-
-    if (!battery) return res.status(404).json({ error: `SFC ${sfc} tidak ditemukan di database!` });
-    if (battery.status === 'BORROWED') {
-      return res.status(400).json({ error: `SFC ${sfc} sedang dipinjam oleh ${battery.borrowed_by}!` });
-    }
-
-    await db.execute({
-      sql: "UPDATE batteries SET status = 'BORROWED', borrowed_by = ? WHERE id = ?",
-      args: [division, Number(battery.id)]
-    });
-    await db.execute({
-      sql: "UPDATE pallets SET status = 'SHORTAGE' WHERE id = ?",
-      args: [Number(battery.pallet_id)]
-    });
-
-    res.json({
-      success: true,
-      message: `SFC ${sfc} dari ${battery.pallet_code} tercatat dipinjam oleh divisi ${division}.`
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/return', async (req, res) => {
-  try {
-    const sfc = (req.body.sfc || '').trim().toUpperCase();
-    const batRes = await db.execute({
-      sql: `SELECT b.*, p.pallet_code FROM batteries b 
-            JOIN pallets p ON b.pallet_id = p.id 
-            WHERE b.sfc = ?`,
-      args: [sfc]
-    });
-    const battery = batRes.rows[0];
-
-    if (!battery) return res.status(404).json({ error: `SFC ${sfc} tidak ditemukan.` });
-    if (battery.status !== 'BORROWED') {
-      return res.status(400).json({ error: `SFC ${sfc} statusnya tidak sedang dipinjam.` });
-    }
-
-    await db.execute({
-      sql: "UPDATE batteries SET status = 'IN_PALLET', borrowed_by = NULL WHERE id = ?",
-      args: [Number(battery.id)]
-    });
+    const db = getDb();
+    const activePallet = await getOrCreateActivePallet(db);
 
     const countRes = await db.execute({
-      sql: "SELECT COUNT(*) as total FROM batteries WHERE pallet_id = ? AND status = 'IN_PALLET'",
-      args: [Number(battery.pallet_id)]
+      sql: `SELECT COUNT(*) as cnt FROM batteries WHERE pallet_code = ? AND status = 'IN_PALLET'`,
+      args: [activePallet.pallet_code],
     });
-    const count = Number(countRes.rows[0].total);
-    const newStatus = count >= 120 ? 'FULL' : 'ACTIVE';
+    const count = Number(countRes.rows[0].cnt || 0);
+    if (count === 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Palet ${activePallet.pallet_code} masih kosong (0 unit).`,
+      });
+    }
+
+    const borrowedRes = await db.execute({
+      sql: `SELECT COUNT(*) as bcnt FROM batteries WHERE pallet_code = ? AND status = 'BORROWED'`,
+      args: [activePallet.pallet_code],
+    });
+    const closedStatus = Number(borrowedRes.rows[0].bcnt || 0) > 0 ? 'SHORTAGE' : 'FULL';
 
     await db.execute({
-      sql: "UPDATE pallets SET status = ? WHERE id = ?",
-      args: [newStatus, Number(battery.pallet_id)]
+      sql: `UPDATE pallets SET status = ? WHERE pallet_code = ?`,
+      args: [closedStatus, activePallet.pallet_code],
     });
 
-    res.json({ success: true, message: `SFC ${sfc} dikembalikan ke ${battery.pallet_code} (${count}/120).` });
+    const newPallet = await getOrCreateActivePallet(db);
+    res.json({
+      success: true,
+      message: `Palet ${activePallet.pallet_code} ditutup (${closedStatus}). Palet aktif baru: ${newPallet.pallet_code}.`,
+    });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
+// 5. POST Peminjaman Baterai
+app.post('/api/borrow', async (req, res) => {
+  try {
+    const sfc = String(req.body.sfc || '').trim().toUpperCase();
+    const division = String(req.body.division || '').trim();
+
+    if (!sfc || !division) {
+      return res.status(400).json({ success: false, message: 'Nomor SFC dan Nama Divisi wajib diisi!' });
+    }
+
+    const db = getDb();
+    const batRes = await db.execute({
+      sql: `SELECT * FROM batteries WHERE sfc = ?`,
+      args: [sfc],
+    });
+    if (batRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: `SFC ${sfc} tidak ditemukan!` });
+    }
+
+    const bat = batRes.rows[0];
+    if (bat.status === 'BORROWED') {
+      return res.status(400).json({ success: false, message: `SFC ${sfc} sedang dipinjam oleh ${bat.division}!` });
+    }
+
+    const now = getNowString();
+    await db.execute({
+      sql: `UPDATE batteries SET status = 'BORROWED', division = ?, updated_at = ? WHERE sfc = ?`,
+      args: [division, now, sfc],
+    });
+
+    await syncPalletStatus(db, bat.pallet_code);
+
+    res.json({
+      success: true,
+      message: `SFC ${sfc} (dari ${bat.pallet_code}) dicatat keluar ke divisi ${division}.`,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// 6. POST Kembalikan Baterai
+app.post('/api/return', async (req, res) => {
+  try {
+    const sfc = String(req.body.sfc || '').trim().toUpperCase();
+    const db = getDb();
+
+    const batRes = await db.execute({
+      sql: `SELECT * FROM batteries WHERE sfc = ?`,
+      args: [sfc],
+    });
+    if (batRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'SFC tidak ditemukan.' });
+    }
+
+    const bat = batRes.rows[0];
+    const now = getNowString();
+    await db.execute({
+      sql: `UPDATE batteries SET status = 'IN_PALLET', division = '-', updated_at = ? WHERE sfc = ?`,
+      args: [now, sfc],
+    });
+
+    await syncPalletStatus(db, bat.pallet_code);
+    res.json({ success: true, message: `SFC ${sfc} berhasil dikembalikan ke ${bat.pallet_code}.` });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// 7. DELETE Hapus SFC dari Palet
 app.delete('/api/battery/:sfc', async (req, res) => {
   try {
-    const sfc = req.params.sfc.trim().toUpperCase();
+    const sfc = String(req.params.sfc || '').trim().toUpperCase();
+    const db = getDb();
+
     const batRes = await db.execute({
-      sql: "SELECT * FROM batteries WHERE sfc = ?",
-      args: [sfc]
+      sql: `SELECT * FROM batteries WHERE sfc = ?`,
+      args: [sfc],
     });
-    const battery = batRes.rows[0];
-    if (!battery) return res.status(404).json({ error: `SFC ${sfc} tidak ditemukan.` });
+    if (batRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'SFC tidak ditemukan.' });
+    }
 
+    const palletCode = batRes.rows[0].pallet_code;
     await db.execute({
-      sql: "DELETE FROM batteries WHERE id = ?",
-      args: [Number(battery.id)]
-    });
-    await db.execute({
-      sql: "UPDATE pallets SET status = 'ACTIVE' WHERE id = ? AND status = 'FULL'",
-      args: [Number(battery.pallet_id)]
+      sql: `DELETE FROM batteries WHERE sfc = ?`,
+      args: [sfc],
     });
 
-    res.json({ success: true, message: `SFC ${sfc} berhasil dihapus dari sistem.` });
+    await syncPalletStatus(db, palletCode);
+    res.json({ success: true, message: `SFC ${sfc} dihapus dari ${palletCode}.` });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
+// 8. GET Detail Isi 1 Palet
 app.get('/api/pallet/:code', async (req, res) => {
   try {
-    const code = req.params.code.trim().toUpperCase();
-    const palRes = await db.execute({
-      sql: "SELECT * FROM pallets WHERE pallet_code = ?",
-      args: [code]
-    });
-    const pallet = palRes.rows[0];
-    if (!pallet) return res.status(404).json({ error: `Palet ${code} tidak ditemukan.` });
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const db = getDb();
 
-    const batRes = await db.execute({
-      sql: "SELECT * FROM batteries WHERE pallet_id = ? ORDER BY id ASC",
-      args: [Number(pallet.id)]
+    const palRes = await db.execute({
+      sql: `SELECT * FROM pallets WHERE pallet_code = ?`,
+      args: [code],
     });
-    res.json({ pallet, batteries: batRes.rows });
+    if (palRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: `Palet ${code} tidak ditemukan.` });
+    }
+
+    const itemsRes = await db.execute({
+      sql: `SELECT * FROM batteries WHERE pallet_code = ? ORDER BY id ASC`,
+      args: [code],
+    });
+
+    const activeCount = itemsRes.rows.filter((i) => i.status === 'IN_PALLET').length;
+
+    res.json({
+      success: true,
+      pallet: palRes.rows[0],
+      activeCount,
+      items: itemsRes.rows,
+    });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// Ekspor Excel Khusus 1 Palet
+// 9. GET Export Excel 1 Palet (ExcelJS)
 app.get('/api/export-pallet/:code', async (req, res) => {
   try {
-    const code = req.params.code.trim().toUpperCase();
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const db = getDb();
+
     const palRes = await db.execute({
-      sql: "SELECT * FROM pallets WHERE pallet_code = ?",
-      args: [code]
+      sql: `SELECT * FROM pallets WHERE pallet_code = ?`,
+      args: [code],
     });
-    const pallet = palRes.rows[0];
-    if (!pallet) return res.status(404).send(`Palet ${code} tidak ditemukan.`);
+    if (palRes.rows.length === 0) {
+      return res.status(404).send('Palet tidak ditemukan');
+    }
+
+    const itemsRes = await db.execute({
+      sql: `SELECT * FROM batteries WHERE pallet_code = ? ORDER BY id ASC`,
+      args: [code],
+    });
 
     const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet(`Isi ${code}`);
+    const sheet = workbook.addWorksheet(code);
 
     sheet.columns = [
       { header: 'No', key: 'no', width: 6 },
       { header: 'Pallet ID', key: 'pallet_code', width: 15 },
-      { header: 'Status Palet', key: 'pallet_status', width: 15 },
-      { header: 'Nomor SFC Baterai', key: 'sfc', width: 25 },
-      { header: 'Status Baterai', key: 'battery_status', width: 15 },
-      { header: 'Dipinjam Divisi', key: 'borrowed_by', width: 20 },
-      { header: 'Waktu Scan', key: 'scanned_at', width: 22 }
+      { header: 'Nomor SFC', key: 'sfc', width: 25 },
+      { header: 'Status', key: 'status', width: 15 },
+      { header: 'Divisi Peminjam', key: 'division', width: 20 },
+      { header: 'Waktu Scan Masuk', key: 'scanned_at', width: 22 },
+      { header: 'Update Terakhir', key: 'updated_at', width: 22 },
     ];
 
-    const rowsRes = await db.execute({
-      sql: `SELECT p.pallet_code, p.status as pallet_status, b.sfc, b.status as battery_status, b.borrowed_by, b.scanned_at
-            FROM batteries b
-            JOIN pallets p ON b.pallet_id = p.id
-            WHERE p.id = ?
-            ORDER BY b.id ASC`,
-      args: [Number(pallet.id)]
-    });
+    sheet.getRow(1).font = { bold: true };
 
-    rowsRes.rows.forEach((row, index) => {
+    if (itemsRes.rows.length === 0) {
       sheet.addRow({
-        no: index + 1,
-        pallet_code: row.pallet_code,
-        pallet_status: row.pallet_status,
-        sfc: row.sfc,
-        battery_status: row.battery_status,
-        borrowed_by: row.borrowed_by || '-',
-        scanned_at: row.scanned_at
+        no: 1,
+        pallet_code: code,
+        sfc: '(Kosong)',
+        status: '-',
+        division: '-',
+        scanned_at: palRes.rows[0].created_at,
+        updated_at: '-',
       });
-    });
+    } else {
+      itemsRes.rows.forEach((item, idx) => {
+        sheet.addRow({
+          no: idx + 1,
+          pallet_code: item.pallet_code,
+          sfc: item.sfc,
+          status: item.status,
+          division: item.division,
+          scanned_at: item.scanned_at,
+          updated_at: item.updated_at,
+        });
+      });
+    }
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename=Detail_${code}.xlsx`);
+    res.setHeader('Content-Disposition', `attachment; filename="${code}_Tracking.xlsx"`);
     await workbook.xlsx.write(res);
     res.end();
   } catch (err) {
-    res.status(500).send(err.message);
+    res.status(500).send('Gagal membuat file Excel: ' + err.message);
   }
 });
 
-// Ekspor Excel Semua Palet
+// 10. GET Export Semua Palet ke Excel (ExcelJS)
 app.get('/api/export', async (req, res) => {
   try {
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet('Data Palet & Baterai');
-
-    sheet.columns = [
-      { header: 'No', key: 'no', width: 6 },
-      { header: 'Pallet ID', key: 'pallet_code', width: 15 },
-      { header: 'Status Palet', key: 'pallet_status', width: 15 },
-      { header: 'Nomor SFC Baterai', key: 'sfc', width: 25 },
-      { header: 'Status Baterai', key: 'battery_status', width: 15 },
-      { header: 'Dipinjam Divisi', key: 'borrowed_by', width: 20 },
-      { header: 'Waktu Scan', key: 'scanned_at', width: 22 }
-    ];
-
-    const rowsRes = await db.execute(`
-      SELECT p.pallet_code, p.status as pallet_status, b.sfc, b.status as battery_status, b.borrowed_by, b.scanned_at
-      FROM batteries b
-      JOIN pallets p ON b.pallet_id = p.id
-      ORDER BY p.id ASC, b.id ASC
+    const db = getDb();
+    const palletsRes = await db.execute(`
+      SELECT p.pallet_code, p.status, p.created_at,
+             COALESCE(SUM(CASE WHEN b.status = 'IN_PALLET' THEN 1 ELSE 0 END), 0) as active_count,
+             COUNT(b.id) as total_count
+      FROM pallets p
+      LEFT JOIN batteries b ON p.pallet_code = b.pallet_code
+      GROUP BY p.id, p.pallet_code, p.status, p.created_at
+      ORDER BY p.id ASC
     `);
 
-    rowsRes.rows.forEach((row, index) => {
-      sheet.addRow({
-        no: index + 1,
-        pallet_code: row.pallet_code,
-        pallet_status: row.pallet_status,
-        sfc: row.sfc,
-        battery_status: row.battery_status,
-        borrowed_by: row.borrowed_by || '-',
-        scanned_at: row.scanned_at
+    const allItemsRes = await db.execute(`SELECT * FROM batteries ORDER BY pallet_code ASC, id ASC`);
+
+    const workbook = new ExcelJS.Workbook();
+    const summarySheet = workbook.addWorksheet('Ringkasan_Palet');
+    summarySheet.columns = [
+      { header: 'Pallet ID', key: 'pallet_code', width: 15 },
+      { header: 'Baterai Aktif', key: 'active_count', width: 16 },
+      { header: 'Total Tercatat', key: 'total_count', width: 16 },
+      { header: 'Status Palet', key: 'status', width: 15 },
+      { header: 'Waktu Dibuat', key: 'created_at', width: 22 },
+    ];
+    summarySheet.getRow(1).font = { bold: true };
+
+    palletsRes.rows.forEach((p) => {
+      summarySheet.addRow({
+        pallet_code: p.pallet_code,
+        active_count: Number(p.active_count || 0),
+        total_count: Number(p.total_count || 0),
+        status: p.status,
+        created_at: p.created_at,
       });
     });
 
+    const detailSheet = workbook.addWorksheet('Detail_Semua_SFC');
+    detailSheet.columns = [
+      { header: 'Pallet ID', key: 'pallet_code', width: 15 },
+      { header: 'No', key: 'no', width: 6 },
+      { header: 'Nomor SFC', key: 'sfc', width: 25 },
+      { header: 'Status', key: 'status', width: 15 },
+      { header: 'Divisi Peminjam', key: 'division', width: 20 },
+      { header: 'Waktu Scan Masuk', key: 'scanned_at', width: 22 },
+      { header: 'Update Terakhir', key: 'updated_at', width: 22 },
+    ];
+    detailSheet.getRow(1).font = { bold: true };
+
+    allItemsRes.rows.forEach((item, idx) => {
+      detailSheet.addRow({
+        pallet_code: item.pallet_code,
+        no: idx + 1,
+        sfc: item.sfc,
+        status: item.status,
+        division: item.division,
+        scanned_at: item.scanned_at,
+        updated_at: item.updated_at,
+      });
+    });
+
+    const today = getNowString().slice(0, 10);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', 'attachment; filename=Laporan_Semua_Pallet.xlsx');
+    res.setHeader('Content-Disposition', `attachment; filename="Semua_Palet_Baterai_${today}.xlsx"`);
     await workbook.xlsx.write(res);
     res.end();
   } catch (err) {
-    res.status(500).send(err.message);
+    res.status(500).send('Gagal ekspor Excel: ' + err.message);
   }
 });
 
-// Ekspor app untuk Vercel Serverless & jalankan listen jika berjalan lokal
+// Fallback ke index.html
+app.get(/.*/, (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// Jalankan server lokal jika tidak di Vercel
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   app.listen(PORT, () => {
-    console.log(`Server berjalan di port ${PORT}`);
+    console.log(`Server berjalan di http://localhost:${PORT}`);
   });
 }
 
