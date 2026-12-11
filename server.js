@@ -340,8 +340,8 @@ app.get('/api/export/:palletId', async (req, res) => {
   }
 });
 
-// 11. Render Langsung Halaman Web (Client-Side Safe Script)
-const htmlPage = `<!DOCTYPE html>
+// 11. Render Langsung Halaman Web (Tanpa Tanda Petik Bermasalah di JS)
+const htmlPage = String.raw`<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="UTF-8" />
@@ -708,9 +708,9 @@ const htmlPage = `<!DOCTYPE html>
             '<td class="py-3.5 px-4">' + badge + '</td>' +
             '<td class="py-3.5 px-4 text-slate-500 text-xs">' + p.created_at + '</td>' +
             '<td class="py-3.5 px-4 text-right space-x-1.5">' +
-              '<button onclick="openPalletModal(\'' + p.id + '\')" class="bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Edit / Lihat Isi</button> ' +
+              '<button data-id="' + p.id + '" onclick="openPalletModal(this.dataset.id)" class="bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Edit / Lihat Isi</button> ' +
               '<a href="/api/export/' + p.id + '" class="inline-block bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Excel</a> ' +
-              '<button onclick="deletePallet(\'' + p.id + '\')" class="bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">Hapus</button>' +
+              '<button data-id="' + p.id + '" onclick="deletePallet(this.dataset.id)" class="bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">Hapus</button>' +
             '</td>' +
           '</tr>';
         }).join('');
@@ -725,7 +725,7 @@ const htmlPage = `<!DOCTYPE html>
               '<td class="py-3 px-4 font-medium">' + item.borrowed_by + '</td>' +
               '<td class="py-3 px-4 text-xs text-slate-500">' + item.updated_at + '</td>' +
               '<td class="py-3 px-4 text-right">' +
-                '<button onclick="returnItem(\'' + item.sfc + '\')" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg">Kembalikan</button>' +
+                '<button data-sfc="' + item.sfc + '" onclick="returnItem(this.dataset.sfc)" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg">Kembalikan</button>' +
               '</td>' +
             '</tr>'
           ).join('');
@@ -768,7 +768,9 @@ const htmlPage = `<!DOCTYPE html>
 
     async function handleBulkSubmit() {
       const textarea = document.getElementById('bulk-sfc-text');
-      const lines = textarea.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const lines = textarea.value.split(/
+?
+/).map(l => l.trim()).filter(Boolean);
       if (lines.length === 0) return showToast('Daftar SFC masih kosong!', 'error');
 
       const res = await fetch('/api/items', {
@@ -853,7 +855,7 @@ const htmlPage = `<!DOCTYPE html>
               (item.status === 'IN_PALLET' ? '<span class="text-emerald-600 font-semibold">Di Palet</span>' : '<span class="text-amber-600 font-semibold">Dipinjam (' + item.borrowed_by + ')</span>') +
             '</td>' +
             '<td class="py-2.5 px-3 text-right">' +
-              '<button onclick="deleteSFC(\'' + item.sfc + '\', \'' + palletId + '\')" class="text-rose-600 hover:text-rose-800 font-semibold text-xs">Hapus</button>' +
+              '<button data-sfc="' + item.sfc + '" data-pid="' + palletId + '" onclick="deleteSFC(this.dataset.sfc, this.dataset.pid)" class="text-rose-600 hover:text-rose-800 font-semibold text-xs">Hapus</button>' +
             '</td>' +
           '</tr>'
         ).join('');
@@ -903,7 +905,7 @@ const htmlPage = `<!DOCTYPE html>
               '<span class="mono font-bold text-slate-900">' + i.sfc + '</span>' +
               '<span class="text-xs text-slate-500 block">Lokasi: <strong class="text-blue-600">' + i.pallet_id + '</strong> • Status: ' + (i.status === 'IN_PALLET' ? 'Tersedia di Palet' : 'Dipinjam (' + i.borrowed_by + ')') + '</span>' +
             '</div>' +
-            '<button onclick="openPalletModal(\'' + i.pallet_id + '\')" class="text-xs bg-slate-100 hover:bg-slate-200 font-semibold px-3 py-1.5 rounded-lg">Buka Palet</button>' +
+            '<button data-pid="' + i.pallet_id + '" onclick="openPalletModal(this.dataset.pid)" class="text-xs bg-slate-100 hover:bg-slate-200 font-semibold px-3 py-1.5 rounded-lg">Buka Palet</button>' +
           '</div>'
         ).join('');
     }
