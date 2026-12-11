@@ -87,31 +87,8 @@ let dbInitialized = false;
 async function ensureDB() {
   if (dbInitialized) return;
 
-  // Auto-migrasi: Cek apakah tabel lama memiliki tipe kolom yang salah atau constraint foreign key lama
-  try {
-    const [pInfo, iInfo, fkList] = await dbBatch([
-      "PRAGMA table_info(pallets)",
-      "PRAGMA table_info(items)",
-      "PRAGMA foreign_key_list(items)"
-    ]);
-    const idCol = pInfo.rows.find(r => r.name === 'id');
-    const palletIdCol = iInfo.rows.find(r => r.name === 'pallet_id');
-    const hasOldSchema =
-      (idCol && String(idCol.type).toUpperCase() !== 'TEXT') ||
-      (palletIdCol && String(palletIdCol.type).toUpperCase() !== 'TEXT') ||
-      (fkList.rows && fkList.rows.length > 0);
-
-    if (hasOldSchema) {
-      await dbBatch([
-        "PRAGMA foreign_keys = OFF",
-        "DROP TABLE IF EXISTS items",
-        "DROP TABLE IF EXISTS pallets",
-        "PRAGMA foreign_keys = ON"
-      ]);
-    }
-  } catch (e) {
-    // Abaikan jika tabel belum ada
-  }
+  // Jangan menghapus tabel/data secara otomatis saat startup. Migrasi dilakukan
+  // secara aditif di bawah agar data operasional yang sudah ada tetap aman.
 
   await dbBatch([
     `CREATE TABLE IF NOT EXISTS pallets (
@@ -125,9 +102,26 @@ async function ensureDB() {
       pallet_id TEXT NOT NULL,
       status TEXT DEFAULT 'IN_PALLET',
       borrowed_by TEXT,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`,
+    `CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      action TEXT NOT NULL,
+      sfc TEXT,
+      from_pallet TEXT,
+      to_pallet TEXT,
+      details TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`
   ]);
+
+  // Migrasi aman untuk database lama: tambahkan created_at tanpa menghapus data.
+  const itemColumns = await dbExecute("PRAGMA table_info(items)");
+  if (!itemColumns.rows.some(c => c.name === 'created_at')) {
+    await dbExecute("ALTER TABLE items ADD COLUMN created_at DATETIME");
+    await dbExecute("UPDATE items SET created_at = COALESCE(updated_at, CURRENT_TIMESTAMP) WHERE created_at IS NULL");
+  }
 
   const existing = await dbExecute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (existing.rows.length === 0) {
@@ -149,7 +143,7 @@ async function getNextPalletId() {
 app.get('/api/dashboard', async (req, res) => {
   try {
     await ensureDB();
-    const [palletsRes, borrowedRes] = await dbBatch([
+    const [palletsRes, borrowedRes, productionRes, overdueRes] = await dbBatch([
       `SELECT p.id, p.status, p.created_at,
               COUNT(CASE WHEN i.status = 'IN_PALLET' THEN 1 END) as active_count,
               COUNT(CASE WHEN i.status = 'BORROWED' THEN 1 END) as borrowed_count
@@ -157,10 +151,16 @@ app.get('/api/dashboard', async (req, res) => {
        LEFT JOIN items i ON p.id = i.pallet_id
        GROUP BY p.id
        ORDER BY p.id DESC`,
-      `SELECT id, sfc, pallet_id, borrowed_by, updated_at
-       FROM items
-       WHERE status = 'BORROWED'
-       ORDER BY updated_at DESC`
+      `SELECT id, sfc, pallet_id, borrowed_by, updated_at,
+              CAST((julianday('now') - julianday(updated_at)) AS INTEGER) as days_borrowed
+       FROM items WHERE status = 'BORROWED' ORDER BY updated_at DESC`,
+      `SELECT date(created_at) as day, COUNT(*) as total
+       FROM items WHERE created_at >= date('now', '-6 days')
+       GROUP BY date(created_at) ORDER BY day ASC`,
+      `SELECT id, sfc, pallet_id, borrowed_by, updated_at,
+              CAST((julianday('now') - julianday(updated_at)) AS INTEGER) as days_borrowed
+       FROM items WHERE status = 'BORROWED'
+       AND julianday('now') - julianday(updated_at) > 3 ORDER BY updated_at ASC`
     ]);
 
     let activePallet = palletsRes.rows.find(p => p.status === 'ACTIVE');
@@ -175,7 +175,9 @@ app.get('/api/dashboard', async (req, res) => {
     res.json({
       activePallet,
       pallets: palletsRes.rows,
-      borrowedItems: borrowedRes.rows
+      borrowedItems: borrowedRes.rows,
+      productionDaily: productionRes.rows,
+      overdueItems: overdueRes.rows
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -234,6 +236,10 @@ app.post('/api/items', async (req, res) => {
         args: [sfc, targetPallet]
       }));
       await dbBatch(statements);
+      await dbBatch(toInsert.map(sfc => ({
+        sql: "INSERT INTO audit_logs (action, sfc, to_pallet, details) VALUES ('INPUT', ?, ?, 'SFC ditambahkan ke palet')",
+        args: [sfc, targetPallet]
+      })));
     }
 
     const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [targetPallet]);
@@ -267,6 +273,7 @@ app.delete('/api/items/:sfc', async (req, res) => {
     if (itemRes.rows.length === 0) return res.status(404).json({ error: 'SFC tidak ditemukan' });
 
     const palletId = itemRes.rows[0].pallet_id;
+    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, details) VALUES ('DELETE', ?, ?, 'SFC dihapus dari sistem')", [sfc, palletId]);
     await dbExecute("DELETE FROM items WHERE sfc = ?", [sfc]);
 
     const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
@@ -278,6 +285,80 @@ app.delete('/api/items/:sfc', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// 5A. Koreksi nomor SFC
+app.put('/api/items/:sfc', async (req, res) => {
+  try {
+    await ensureDB();
+    const oldSfc = String(req.params.sfc || '').trim().toUpperCase();
+    const newSfc = String(req.body.newSfc || '').trim().toUpperCase();
+    if (!newSfc) return res.status(400).json({ error: 'Nomor SFC baru wajib diisi' });
+    const current = await dbExecute('SELECT * FROM items WHERE sfc = ?', [oldSfc]);
+    if (!current.rows.length) return res.status(404).json({ error: 'SFC tidak ditemukan' });
+    if (oldSfc !== newSfc) {
+      const duplicate = await dbExecute('SELECT id FROM items WHERE sfc = ?', [newSfc]);
+      if (duplicate.rows.length) return res.status(409).json({ error: 'Nomor SFC baru sudah digunakan' });
+    }
+    await dbExecute('UPDATE items SET sfc = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?', [newSfc, oldSfc]);
+    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details) VALUES ('EDIT_SFC', ?, ?, ?, ?)", [newSfc, current.rows[0].pallet_id, current.rows[0].pallet_id, `SFC ${oldSfc} dikoreksi menjadi ${newSfc}`]);
+    res.json({ message: `SFC berhasil dikoreksi menjadi ${newSfc}` });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// 5B. Transfer satu atau beberapa SFC antar palet
+app.post('/api/items/transfer', async (req, res) => {
+  try {
+    await ensureDB();
+    const sfcs = [...new Set((req.body.sfcs || []).map(v => String(v).trim().toUpperCase()).filter(Boolean))];
+    const target = String(req.body.targetPallet || '').trim().toUpperCase();
+    if (!sfcs.length || !target) return res.status(400).json({ error: 'Pilih SFC dan palet tujuan' });
+    const targetInfo = await dbExecute('SELECT id FROM pallets WHERE id = ?', [target]);
+    if (!targetInfo.rows.length) return res.status(404).json({ error: 'Palet tujuan tidak ditemukan' });
+    const targetCurrent = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [target]);
+    let availableSlots = Math.max(0, 120 - Number(targetCurrent.rows[0].cnt));
+    const moved = [];
+    for (const sfc of sfcs) {
+      const item = await dbExecute('SELECT pallet_id, status FROM items WHERE sfc = ?', [sfc]);
+      if (!item.rows.length) continue;
+      if (item.rows[0].status === 'BORROWED') continue;
+      if (item.rows[0].pallet_id === target) continue;
+      if (availableSlots <= 0) continue;
+      const from = item.rows[0].pallet_id;
+      await dbExecute('UPDATE items SET pallet_id = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?', [target, sfc]);
+      availableSlots -= 1;
+      await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details) VALUES ('TRANSFER', ?, ?, ?, 'SFC dipindahkan antar palet')", [sfc, from, target]);
+      moved.push(sfc);
+      const count = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [from]);
+      if (Number(count.rows[0].cnt) < 120) await dbExecute("UPDATE pallets SET status = 'SHORTAGE' WHERE id = ? AND status = 'FULL'", [from]);
+    }
+    const targetCount = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [target]);
+    if (Number(targetCount.rows[0].cnt) >= 120) await dbExecute("UPDATE pallets SET status = 'FULL' WHERE id = ? AND status != 'ACTIVE'", [target]);
+    res.json({ moved: moved.length, skipped: sfcs.length - moved.length, message: `${moved.length} SFC berhasil dipindahkan` });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// 5C. Aktifkan kembali palet lama
+app.post('/api/pallets/:id/activate', async (req, res) => {
+  try {
+    await ensureDB();
+    const palletId = String(req.params.id).trim().toUpperCase();
+    const target = await dbExecute('SELECT id, status FROM pallets WHERE id = ?', [palletId]);
+    if (!target.rows.length) return res.status(404).json({ error: 'Palet tidak ditemukan' });
+    const active = await dbExecute("SELECT id FROM pallets WHERE status = 'ACTIVE' AND id != ?", [palletId]);
+    for (const row of active.rows) {
+      const count = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [row.id]);
+      await dbExecute('UPDATE pallets SET status = ? WHERE id = ?', [Number(count.rows[0].cnt) >= 120 ? 'FULL' : 'SHORTAGE', row.id]);
+    }
+    await dbExecute("UPDATE pallets SET status = 'ACTIVE' WHERE id = ?", [palletId]);
+    res.json({ message: `Palet ${palletId} sekarang aktif dan siap menerima input` });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Riwayat audit untuk tampilan dan ekspor
+app.get('/api/audit', async (req, res) => {
+  try { await ensureDB(); const r = await dbExecute('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 2000'); res.json(r.rows); }
+  catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // 6. Hapus Palet Permanen
@@ -310,6 +391,7 @@ app.post('/api/borrow', async (req, res) => {
     }
 
     await dbExecute("UPDATE items SET status = 'BORROWED', borrowed_by = ?, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [String(division).trim(), cleanSfc]);
+    await dbExecute("INSERT INTO audit_logs (action, sfc, from_pallet, details) VALUES ('BORROW', ?, ?, ?)", [cleanSfc, check.rows[0].pallet_id, `Dipinjam oleh ${String(division).trim()}`]);
 
     res.json({ message: `SFC ${cleanSfc} dicatat dipinjam oleh ${division}` });
   } catch (err) {
@@ -322,7 +404,9 @@ app.post('/api/return', async (req, res) => {
   const { sfc } = req.body;
   try {
     await ensureDB();
-    await dbExecute("UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [sfc]);
+    const item = await dbExecute('SELECT pallet_id FROM items WHERE sfc = ?', [String(sfc).trim().toUpperCase()]);
+    await dbExecute("UPDATE items SET status = 'IN_PALLET', borrowed_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE sfc = ?", [String(sfc).trim().toUpperCase()]);
+    if (item.rows.length) await dbExecute("INSERT INTO audit_logs (action, sfc, to_pallet, details) VALUES ('RETURN', ?, ?, 'Baterai dikembalikan')", [String(sfc).trim().toUpperCase(), item.rows[0].pallet_id]);
     res.json({ message: `SFC ${sfc} telah dikembalikan ke palet asalnya` });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -341,53 +425,64 @@ app.get('/api/search/:sfc', async (req, res) => {
   }
 });
 
-// 10. Export Excel Per Palet atau Semua Palet
+// 10. Ekspor Excel profesional multi-sheet
 app.get('/api/export/:palletId', async (req, res) => {
   try {
     await ensureDB();
     const { palletId } = req.params;
     const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet(palletId === 'ALL' ? 'Semua Palet' : palletId);
+    workbook.creator = 'Smart Pallet Tracking';
+    workbook.created = new Date();
+    const filter = palletId === 'ALL' ? '' : ' WHERE p.id = ?';
+    const args = palletId === 'ALL' ? [] : [palletId];
 
-    sheet.columns = [
-      { header: 'No', key: 'no', width: 6 },
-      { header: 'Pallet ID', key: 'pallet_id', width: 15 },
-      { header: 'Nomor SFC Baterai', key: 'sfc', width: 25 },
-      { header: 'Status', key: 'status', width: 15 },
-      { header: 'Peminjam / Divisi', key: 'borrowed_by', width: 20 },
-      { header: 'Waktu Update', key: 'updated_at', width: 22 },
+    const summary = workbook.addWorksheet('Ringkasan Palet');
+    summary.columns = [
+      { header: 'Pallet ID', key: 'id', width: 18 }, { header: 'Status', key: 'status', width: 16 },
+      { header: 'Baterai Aktif', key: 'active_count', width: 16 }, { header: 'Dipinjam', key: 'borrowed_count', width: 14 },
+      { header: 'Dibuat', key: 'created_at', width: 24 }
     ];
+    const palletRows = await dbExecute(`SELECT p.id, p.status, p.created_at, COUNT(CASE WHEN i.status='IN_PALLET' THEN 1 END) active_count, COUNT(CASE WHEN i.status='BORROWED' THEN 1 END) borrowed_count FROM pallets p LEFT JOIN items i ON p.id=i.pallet_id${filter} GROUP BY p.id ORDER BY p.id`, args);
+    palletRows.rows.forEach(r => summary.addRow(r));
 
-    let query = "SELECT * FROM items ORDER BY pallet_id DESC, id ASC";
-    let args = [];
-    if (palletId !== 'ALL') {
-      query = "SELECT * FROM items WHERE pallet_id = ? ORDER BY id ASC";
-      args = [palletId];
-    }
+    const detail = workbook.addWorksheet('Detail Seluruh SFC');
+    detail.columns = [
+      { header: 'No', key: 'no', width: 7 }, { header: 'Pallet ID', key: 'pallet_id', width: 18 },
+      { header: 'Nomor SFC', key: 'sfc', width: 28 }, { header: 'Status', key: 'status', width: 18 },
+      { header: 'Peminjam / Divisi', key: 'borrowed_by', width: 24 }, { header: 'Waktu Input', key: 'created_at', width: 23 },
+      { header: 'Waktu Update', key: 'updated_at', width: 23 }
+    ];
+    const itemSql = palletId === 'ALL' ? 'SELECT * FROM items ORDER BY pallet_id, id' : 'SELECT * FROM items WHERE pallet_id = ? ORDER BY id';
+    const itemRows = await dbExecute(itemSql, args);
+    itemRows.rows.forEach((r, i) => detail.addRow({ no: i + 1, ...r, status: r.status === 'IN_PALLET' ? 'Di Dalam Palet' : 'Dipinjam', borrowed_by: r.borrowed_by || '-' }));
 
-    const itemsRes = await dbExecute(query, args);
-    itemsRes.rows.forEach((row, index) => {
-      sheet.addRow({
-        no: index + 1,
-        pallet_id: row.pallet_id,
-        sfc: row.sfc,
-        status: row.status === 'IN_PALLET' ? 'Di Dalam Palet' : 'Dipinjam',
-        borrowed_by: row.borrowed_by || '-',
-        updated_at: row.updated_at
-      });
+    const audit = workbook.addWorksheet('Riwayat & Audit Log');
+    audit.columns = [
+      { header: 'ID', key: 'id', width: 9 }, { header: 'Aksi', key: 'action', width: 18 },
+      { header: 'Nomor SFC', key: 'sfc', width: 28 }, { header: 'Dari Palet', key: 'from_pallet', width: 18 },
+      { header: 'Ke Palet', key: 'to_pallet', width: 18 }, { header: 'Keterangan', key: 'details', width: 42 },
+      { header: 'Waktu', key: 'created_at', width: 24 }
+    ];
+    const auditSql = palletId === 'ALL' ? 'SELECT * FROM audit_logs ORDER BY id DESC' : 'SELECT * FROM audit_logs WHERE from_pallet = ? OR to_pallet = ? ORDER BY id DESC';
+    const auditArgs = palletId === 'ALL' ? [] : [palletId, palletId];
+    const auditRows = await dbExecute(auditSql, auditArgs);
+    auditRows.rows.forEach(r => audit.addRow(r));
+
+    workbook.eachSheet(sheet => {
+      sheet.views = [{ state: 'frozen', ySplit: 1 }];
+      sheet.autoFilter = { from: 'A1', to: { row: 1, column: sheet.columnCount } };
+      const header = sheet.getRow(1);
+      header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+      header.alignment = { vertical: 'middle', horizontal: 'center' };
+      header.height = 22;
+      sheet.eachRow((row, rowNumber) => { if (rowNumber > 1) row.alignment = { vertical: 'middle' }; });
     });
-
-    sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-    sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
-
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename=Tracking_${palletId}.xlsx`);
-
+    res.setHeader('Content-Disposition', `attachment; filename=Tracking_${palletId}_MultiSheet.xlsx`);
     await workbook.xlsx.write(res);
     res.end();
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // 11. Render Langsung Halaman Web
@@ -402,6 +497,8 @@ const htmlPage = String.raw`<!DOCTYPE html>
   <style>
     body { font-family: 'Inter', sans-serif; background-color: #f1f5f9; }
     .mono { font-family: 'JetBrains Mono', monospace; }
+    @keyframes overduePulse { 0%,100% { box-shadow: 0 0 0 0 rgba(225,29,72,.08); } 50% { box-shadow: 0 0 0 4px rgba(225,29,72,.18); } }
+    .overdue-alert { animation: overduePulse 1.4s ease-in-out infinite; }
     @media print {
       body * { visibility: hidden; }
       #print-area, #print-area * { visibility: visible; }
@@ -537,11 +634,24 @@ const htmlPage = String.raw`<!DOCTYPE html>
         </button>
       </div>
 
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6">
+          <h3 class="text-lg font-bold text-slate-900">Analitik Produksi Harian</h3>
+          <p class="text-xs text-slate-500 mb-4">Jumlah baterai masuk per hari (7 hari terakhir)</p>
+          <div id="production-chart" class="w-full overflow-hidden"><p class="text-sm text-slate-400">Memuat grafik...</p></div>
+        </div>
+        <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6">
+          <h3 class="text-lg font-bold text-slate-900">Peminjaman Overdue</h3>
+          <p class="text-xs text-slate-500 mb-4">Baterai yang dipinjam lebih dari 3 hari</p>
+          <div id="overdue-list" class="space-y-2"><p class="text-sm text-slate-400">Memuat data...</p></div>
+        </div>
+      </div>
+
       <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 class="text-lg font-bold text-slate-900">4. Monitoring Status Semua Palet</h3>
-            <p class="text-xs text-slate-500">Klik "Edit / Lihat Isi" untuk menghapus SFC salah input atau menghapus palet</p>
+            <p class="text-xs text-slate-500">Klik "Edit / Lihat Isi" untuk koreksi SFC, transfer item, atau menghapus data</p>
           </div>
           <a href="/api/export/ALL" class="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2.5 rounded-xl shadow-sm transition text-sm">
             📥 Ekspor Semua Palet (.xlsx)
@@ -605,12 +715,18 @@ const htmlPage = String.raw`<!DOCTYPE html>
       <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
         <div>
           <h3 class="font-bold text-lg text-slate-900">Detail & Edit Isi Palet <span id="modal-pallet-id" class="mono text-blue-600"></span></h3>
-          <p class="text-xs text-slate-500">Hapus satuan SFC jika terjadi kesalahan scan</p>
+          <p class="text-xs text-slate-500">Koreksi nomor, pilih beberapa SFC untuk transfer, atau hapus data</p>
         </div>
         <button onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-2xl font-bold leading-none">&times;</button>
       </div>
 
       <div class="p-6 overflow-y-auto flex-1 space-y-4">
+        <div class="flex flex-wrap items-center gap-2 bg-indigo-50 p-3 rounded-xl border border-indigo-100">
+          <label class="text-xs font-semibold text-slate-700">Palet tujuan</label>
+          <input id="transfer-target" type="text" placeholder="PLT-0002" class="mono text-sm px-3 py-2 rounded-lg border border-slate-300 w-32" />
+          <button onclick="transferSelected()" class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-lg">Pindahkan SFC Terpilih</button>
+          <span id="transfer-selection-count" class="text-xs text-slate-500">0 dipilih</span>
+        </div>
         <div class="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200">
           <div id="modal-barcode-box" class="flex flex-col items-center"></div>
           <button id="modal-delete-pallet-btn" class="bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-sm transition">
@@ -621,6 +737,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
         <table class="w-full text-left border-collapse text-sm">
           <thead>
             <tr class="border-b border-slate-200 text-xs uppercase text-slate-400">
+              <th class="py-2 px-3"><input type="checkbox" id="select-all-modal" onchange="toggleAllModalItems(this.checked)" title="Pilih semua" /></th>
               <th class="py-2 px-3">No</th>
               <th class="py-2 px-3">Nomor SFC</th>
               <th class="py-2 px-3">Status</th>
@@ -774,12 +891,15 @@ const htmlPage = String.raw`<!DOCTYPE html>
             '<td class="py-3.5 px-4 text-slate-500 text-xs">' + p.created_at + '</td>' +
             '<td class="py-3.5 px-4 text-right space-x-1.5">' +
               '<button data-id="' + p.id + '" onclick="openPalletModal(this.dataset.id)" class="bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Edit / Lihat Isi</button> ' +
+              (p.status !== 'ACTIVE' ? '<button data-id="' + p.id + '" onclick="activatePallet(this.dataset.id)" class="bg-blue-100 hover:bg-blue-200 text-blue-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg">Jadikan Aktif</button> ' : '') +
               '<a href="/api/export/' + p.id + '" class="inline-block bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Excel</a> ' +
               '<button data-id="' + p.id + '" onclick="deletePallet(this.dataset.id)" class="bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">Hapus</button>' +
             '</td>' +
           '</tr>';
         }).join('');
 
+        renderProductionChart(data.productionDaily || []);
+        renderOverdueItems(data.overdueItems || []);
         const borrowedBody = document.getElementById('borrowed-table-body');
         borrowedBody.innerHTML = data.borrowedItems.length === 0
           ? '<tr><td colspan="5" class="py-8 text-center text-slate-400">Tidak ada baterai yang sedang dipinjam</td></tr>'
@@ -926,15 +1046,17 @@ const htmlPage = String.raw`<!DOCTYPE html>
 
       const tbody = document.getElementById('modal-items-body');
       tbody.innerHTML = data.items.length === 0
-        ? '<tr><td colspan="4" class="py-6 text-center text-slate-400">Palet ini masih kosong</td></tr>'
+        ? '<tr><td colspan="5" class="py-6 text-center text-slate-400">Palet ini masih kosong</td></tr>'
         : data.items.map((item, idx) =>
           '<tr>' +
+            '<td class="py-2.5 px-3">' + (item.status === 'IN_PALLET' ? '<input class="modal-item-check" type="checkbox" value="' + item.sfc + '" onchange="updateTransferSelection()" />' : '') + '</td>' +
             '<td class="py-2.5 px-3 text-slate-400">' + (idx + 1) + '</td>' +
             '<td class="py-2.5 px-3 mono font-semibold text-slate-800">' + item.sfc + '</td>' +
             '<td class="py-2.5 px-3 text-xs">' +
               (item.status === 'IN_PALLET' ? '<span class="text-emerald-600 font-semibold">Di Palet</span>' : '<span class="text-amber-600 font-semibold">Dipinjam (' + item.borrowed_by + ')</span>') +
             '</td>' +
-            '<td class="py-2.5 px-3 text-right">' +
+            '<td class="py-2.5 px-3 text-right whitespace-nowrap">' +
+              '<button data-sfc="' + item.sfc + '" data-pid="' + palletId + '" onclick="editSFC(this.dataset.sfc, this.dataset.pid)" class="text-blue-600 hover:text-blue-800 font-semibold text-xs mr-3">Edit</button>' +
               '<button data-sfc="' + item.sfc + '" data-pid="' + palletId + '" onclick="deleteSFC(this.dataset.sfc, this.dataset.pid)" class="text-rose-600 hover:text-rose-800 font-semibold text-xs">Hapus</button>' +
             '</td>' +
           '</tr>'
@@ -943,6 +1065,73 @@ const htmlPage = String.raw`<!DOCTYPE html>
       const modal = document.getElementById('pallet-modal');
       modal.classList.remove('hidden');
       modal.classList.add('flex');
+    }
+
+    function renderProductionChart(rows) {
+      const el = document.getElementById('production-chart');
+      if (!el) return;
+      const days = [];
+      const now = new Date();
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(now); d.setDate(now.getDate() - i);
+        const key = d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+        const found = rows.find(r => r.day === key);
+        days.push({ label: d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short' }), value: Number(found ? found.total : 0) });
+      }
+      const max = Math.max(1, ...days.map(d => d.value));
+      const bars = days.map((d, i) => {
+        const h = Math.max(2, Math.round((d.value / max) * 112));
+        const x = 28 + i * 49;
+        return '<rect x="' + x + '" y="' + (132-h) + '" width="25" height="' + h + '" rx="4" fill="#2563eb"/><text x="' + (x+12) + '" y="' + (125-h) + '" text-anchor="middle" font-size="10" fill="#334155">' + d.value + '</text><text x="' + (x+12) + '" y="151" text-anchor="middle" font-size="9" fill="#64748b">' + d.label + '</text>';
+      }).join('');
+      el.innerHTML = '<svg viewBox="0 0 380 165" role="img" aria-label="Grafik baterai masuk per hari" style="width:100%;height:auto"><line x1="15" y1="132" x2="365" y2="132" stroke="#cbd5e1"/>' + bars + '</svg>';
+    }
+
+    function renderOverdueItems(items) {
+      const el = document.getElementById('overdue-list');
+      if (!el) return;
+      el.innerHTML = items.length ? items.map(i => '<div class="overdue-alert flex items-center justify-between gap-3 p-3 rounded-lg border border-rose-200 bg-rose-50"><div><div class="mono text-sm font-bold text-rose-800">' + i.sfc + '</div><div class="text-xs text-rose-700">' + i.borrowed_by + ' • ' + i.pallet_id + '</div></div><span class="text-xs font-bold text-rose-700 whitespace-nowrap">' + i.days_borrowed + ' hari</span></div>').join('') : '<p class="text-sm text-emerald-600">Tidak ada peminjaman overdue.</p>';
+    }
+
+    async function activatePallet(palletId) {
+      if (!confirm('Jadikan ' + palletId + ' sebagai palet aktif? Palet aktif sebelumnya akan ditutup.')) return;
+      const res = await fetch('/api/pallets/' + encodeURIComponent(palletId) + '/activate', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) return showToast(data.error || 'Gagal mengaktifkan palet', 'error');
+      showToast(data.message); loadDashboard();
+    }
+
+    async function editSFC(sfc, palletId) {
+      const newSfc = prompt('Koreksi nomor SFC:', sfc);
+      if (newSfc === null || !newSfc.trim() || newSfc.trim().toUpperCase() === sfc) return;
+      const res = await fetch('/api/items/' + encodeURIComponent(sfc), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ newSfc }) });
+      const data = await res.json();
+      if (!res.ok) return showToast(data.error || 'Gagal mengoreksi SFC', 'error');
+      showToast(data.message); openPalletModal(palletId); loadDashboard();
+    }
+
+    function toggleAllModalItems(checked) {
+      document.querySelectorAll('.modal-item-check').forEach(el => { el.checked = checked; });
+      updateTransferSelection();
+    }
+
+    function updateTransferSelection() {
+      const count = document.querySelectorAll('.modal-item-check:checked').length;
+      const label = document.getElementById('transfer-selection-count');
+      if (label) label.textContent = count + ' dipilih';
+    }
+
+    async function transferSelected() {
+      const sfcs = [...document.querySelectorAll('.modal-item-check:checked')].map(el => el.value);
+      const targetPallet = document.getElementById('transfer-target').value.trim().toUpperCase();
+      if (!sfcs.length) return showToast('Pilih minimal satu SFC yang akan dipindahkan', 'error');
+      if (!targetPallet) return showToast('Isi ID palet tujuan', 'error');
+      if (!confirm('Pindahkan ' + sfcs.length + ' SFC ke ' + targetPallet + '?')) return;
+      const res = await fetch('/api/items/transfer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sfcs, targetPallet }) });
+      const data = await res.json();
+      if (!res.ok) return showToast(data.error || 'Transfer gagal', 'error');
+      showToast(data.message + (data.skipped ? ' (' + data.skipped + ' dilewati)' : ''));
+      openPalletModal(document.getElementById('modal-pallet-id').textContent); loadDashboard();
     }
 
     function closeModal() {
