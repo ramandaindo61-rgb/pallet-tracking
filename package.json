@@ -1,19 +1,16 @@
 {
-  "name": "pallet-tracking",
-  "version": "1.0.0",
-  "description": "Sistem Tracking Palet Baterai",
+  "name": "pallet-tracking-system",
+  "version": "2.0.0",
+  "description": "Smart Battery Pallet Tracking System",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
   "dependencies": {
     "@libsql/client": "^0.14.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
     "exceljs": "^4.4.0",
-    "express": "^5.1.0",
-    "jsbarcode": "^3.12.3"
+    "express": "^4.21.1"
   }
 }
