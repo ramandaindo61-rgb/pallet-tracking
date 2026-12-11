@@ -516,7 +516,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
         <div class="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center font-bold text-lg shadow-inner">🔋</div>
         <div>
           <h1 class="font-bold text-lg tracking-tight leading-none">Smart Pallet Tracking</h1>
-          <span class="text-xs text-slate-400">Battery Warehouse Management System</span>
+          <span class="text-xs text-slate-400">Battery Srap Room Management System #TEAMGACOR</span>
         </div>
       </div>
 
