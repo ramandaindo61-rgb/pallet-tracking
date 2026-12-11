@@ -1,6 +1,6 @@
 const express = require('express');
 const cors = require('cors');
-const { createClient } = require('@libsql/client/web');
+const { createClient } = require('@libsql/client');
 const ExcelJS = require('exceljs');
 
 const app = express();
