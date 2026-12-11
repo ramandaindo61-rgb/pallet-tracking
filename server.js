@@ -316,7 +316,7 @@ app.get('/api/export/:palletId', async (req, res) => {
   }
 });
 
-// 11. Render Langsung Halaman Web (Anti Not Found di Vercel)
+// 11. Render Langsung Halaman Web (Barcode Generator Mandiri Tanpa CDN)
 const htmlPage = `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -324,7 +324,6 @@ const htmlPage = `<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Enterprise Battery Pallet Tracking</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
   <style>
     body { font-family: 'Inter', sans-serif; background-color: #f1f5f9; }
@@ -332,7 +331,7 @@ const htmlPage = `<!DOCTYPE html>
     @media print {
       body * { visibility: hidden; }
       #print-area, #print-area * { visibility: visible; }
-      #print-area { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; }
+      #print-area { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; background: white; padding: 20px; }
     }
   </style>
 </head>
@@ -403,10 +402,11 @@ const htmlPage = `<!DOCTYPE html>
             <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-6 py-3 rounded-xl shadow-sm transition">Input SFC</button>
           </form>
 
-          <div id="print-area" class="bg-slate-50 border-2 border-dashed border-slate-300 rounded-2xl p-6 flex flex-col items-center justify-center">
-            <span class="text-xs font-bold tracking-widest text-slate-400 uppercase mb-2">LABEL BARCODE PALET</span>
-            <svg id="pallet-barcode" class="max-w-full h-auto"></svg>
-            <p class="text-xs text-slate-500 mt-2">Kapasitas: <span id="barcode-cap-text">0 / 120 Unit</span></p>
+          <!-- Area Barcode Mandiri -->
+          <div id="print-area" class="bg-white border-2 border-dashed border-slate-300 rounded-2xl p-6 flex flex-col items-center justify-center">
+            <span class="text-xs font-bold tracking-widest text-slate-400 uppercase mb-3">LABEL BARCODE PALET</span>
+            <div id="pallet-barcode-box" class="flex flex-col items-center justify-center min-h-[90px]"></div>
+            <p class="text-xs text-slate-500 mt-3">Kapasitas: <span id="barcode-cap-text">0 / 120 Unit</span></p>
           </div>
 
           <div class="flex flex-wrap gap-3 pt-2">
@@ -533,8 +533,8 @@ const htmlPage = `<!DOCTYPE html>
       </div>
 
       <div class="p-6 overflow-y-auto flex-1 space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
-          <svg id="modal-barcode" class="h-14"></svg>
+        <div class="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200">
+          <div id="modal-barcode-box" class="flex flex-col items-center"></div>
           <button id="modal-delete-pallet-btn" class="bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-sm transition">
             🗑️ Hapus Palet Ini Permanen
           </button>
@@ -558,21 +558,62 @@ const htmlPage = `<!DOCTYPE html>
   <script>
     let currentActivePalletId = 'PLT-0001';
 
-    function renderBarcode(elementId, value) {
-      try {
-        JsBarcode('#' + elementId, value, {
-          format: "CODE128",
-          lineColor: "#0f172a",
-          width: 2.2,
-          height: 65,
-          displayValue: true,
-          font: "JetBrains Mono",
-          fontSize: 15,
-          margin: 8
-        });
-      } catch (e) {
-        console.error("Gagal render barcode:", e);
+    // Generator Barcode Code 128 Mandiri (100% Jalan Tanpa Internet/CDN)
+    const CODE128_PATTERNS = [
+      "11011001100","11001101100","11001100110","10010011000","10010001100","10001001100","10011001000","10011000100","10001100100","11001001000",
+      "11001000100","11000100100","10110011100","10011011100","10011001110","10111001100","10011101100","10011100110","11001110010","11001011100",
+      "11001001110","11011100100","11001110100","11101101110","11101001100","11100101100","11100100110","11101100100","11100110100","11100110010",
+      "11011011000","11011000110","11000110110","10100011000","10001011000","10001000110","10110001000","10001101000","10001100010","11010001000",
+      "11000101000","11000100010","10110111000","10110001110","10001101110","10111011000","10111000110","10001110110","11101110110","11010001110",
+      "11000101110","11011101000","11011100010","11011101110","11101011000","11101000110","11100010110","11101101000","11101100010","11100011010",
+      "11101111010","11001000010","11110001010","10100110000","10100001100","10010110000","10010000110","10000101100","10000100110","10110010000",
+      "10110000100","10011010000","10011000010","10000110100","10000110010","11000010010","11001010000","11110111010","11000010100","10001111010",
+      "10100111100","10010111100","10010011110","10111100100","10011110100","10011110010","11110100100","11110010100","11110010010","11011011110",
+      "11011110110","11110110110","10101111000","10100011110","10001011110","10111101000","10111100010","11110101000","11110100010","10111011110",
+      "10111101110","11101011110","11110101110","11010000100","11010010000","11010011100","1100011101011"
+    ];
+
+    function renderBarcode(containerId, text, barHeight = 68, barWidth = 2.2) {
+      const container = document.getElementById(containerId);
+      if (!container) return;
+
+      const str = String(text || 'PLT-0001');
+      let codes = [104]; // Start Code B
+      let checksum = 104;
+
+      for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i) - 32;
+        if (code >= 0 && code <= 95) {
+          codes.push(code);
+          checksum += code * (i + 1);
+        }
       }
+      codes.push(checksum % 103);
+      codes.push(106); // Stop
+
+      let binary = '';
+      codes.forEach(c => { binary += CODE128_PATTERNS[c] || ''; });
+
+      const quietZone = 10;
+      const totalModules = binary.length + quietZone * 2;
+      const svgWidth = Math.round(totalModules * barWidth);
+      const svgHeight = barHeight + 26;
+
+      let rects = '';
+      for (let i = 0; i < binary.length; i++) {
+        if (binary[i] === '1') {
+          const x = ((i + quietZone) * barWidth).toFixed(2);
+          rects += `<rect x="${x}" y="4" width="${barWidth}" height="${barHeight}" fill="#0f172a"/>`;
+        }
+      }
+
+      container.innerHTML = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="${svgWidth}" height="${svgHeight}" viewBox="0 0 ${svgWidth} ${svgHeight}" class="max-w-full h-auto bg-white rounded">
+          <rect width="100%" height="100%" fill="#ffffff"/>
+          ${rects}
+          <text x="50%" y="${barHeight + 21}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="14" font-weight="700" fill="#0f172a">${str}</text>
+        </svg>
+      `;
     }
 
     function showToast(message, type = 'success') {
@@ -597,66 +638,76 @@ const htmlPage = `<!DOCTYPE html>
     }
 
     async function loadDashboard() {
-      const res = await fetch('/api/dashboard');
-      const data = await res.json();
+      // Langsung gambar barcode default sebelum fetch selesai agar tidak pernah kosong
+      renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
 
-      currentActivePalletId = data.activePallet.id;
-      const activeCount = Number(data.activePallet.active_count || 0);
+      try {
+        const res = await fetch('/api/dashboard');
+        const data = await res.json();
 
-      document.getElementById('stat-active-id').textContent = currentActivePalletId;
-      document.getElementById('active-pallet-title').textContent = currentActivePalletId;
-      document.getElementById('active-count').textContent = activeCount;
-      document.getElementById('barcode-cap-text').textContent = activeCount + ' / 120 Unit';
+        if (!data || !data.activePallet) return;
 
-      const percent = Math.min(100, Math.round((activeCount / 120) * 100));
-      document.getElementById('capacity-bar').style.width = percent + '%';
+        currentActivePalletId = data.activePallet.id;
+        const activeCount = Number(data.activePallet.active_count || 0);
 
-      renderBarcode('pallet-barcode', currentActivePalletId);
+        document.getElementById('stat-active-id').textContent = currentActivePalletId;
+        document.getElementById('active-pallet-title').textContent = currentActivePalletId;
+        document.getElementById('active-count').textContent = activeCount;
+        document.getElementById('barcode-cap-text').textContent = activeCount + ' / 120 Unit';
 
-      let totalItems = 0;
-      let totalBorrowed = 0;
-      data.pallets.forEach(p => {
-        totalItems += Number(p.active_count || 0);
-        totalBorrowed += Number(p.borrowed_count || 0);
-      });
-      document.getElementById('stat-total-pallets').textContent = data.pallets.length;
-      document.getElementById('stat-total-items').textContent = totalItems + ' Unit';
-      document.getElementById('stat-borrowed-items').textContent = totalBorrowed + ' Unit';
+        const percent = Math.min(100, Math.round((activeCount / 120) * 100));
+        document.getElementById('capacity-bar').style.width = percent + '%';
 
-      const tbody = document.getElementById('pallets-table-body');
-      tbody.innerHTML = data.pallets.map(p => {
-        let badge = '<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-rose-100 text-rose-700">SHORTAGE</span>';
-        if (p.status === 'ACTIVE') badge = '<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-blue-100 text-blue-700">ACTIVE</span>';
-        if (p.status === 'FULL') badge = '<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-100 text-emerald-700">FULL</span>';
+        // Gambar ulang barcode sesuai ID aktif dari database
+        renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
 
-        return '<tr class="hover:bg-slate-50 transition">' +
-          '<td class="py-3.5 px-4 font-bold mono text-slate-900">' + p.id + (p.status === 'ACTIVE' ? ' <span class="text-xs font-normal text-blue-600">(Aktif)</span>' : '') + '</td>' +
-          '<td class="py-3.5 px-4 font-semibold">' + p.active_count + ' / 120</td>' +
-          '<td class="py-3.5 px-4 text-amber-600 font-medium">' + p.borrowed_count + ' Unit</td>' +
-          '<td class="py-3.5 px-4">' + badge + '</td>' +
-          '<td class="py-3.5 px-4 text-slate-500 text-xs">' + p.created_at + '</td>' +
-          '<td class="py-3.5 px-4 text-right space-x-1.5">' +
-            '<button onclick="openPalletModal(\'' + p.id + '\')" class="bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Edit / Lihat Isi</button> ' +
-            '<a href="/api/export/' + p.id + '" class="inline-block bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Excel</a> ' +
-            '<button onclick="deletePallet(\'' + p.id + '\')" class="bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">Hapus</button>' +
-          '</td>' +
-        '</tr>';
-      }).join('');
+        let totalItems = 0;
+        let totalBorrowed = 0;
+        data.pallets.forEach(p => {
+          totalItems += Number(p.active_count || 0);
+          totalBorrowed += Number(p.borrowed_count || 0);
+        });
+        document.getElementById('stat-total-pallets').textContent = data.pallets.length;
+        document.getElementById('stat-total-items').textContent = totalItems + ' Unit';
+        document.getElementById('stat-borrowed-items').textContent = totalBorrowed + ' Unit';
 
-      const borrowedBody = document.getElementById('borrowed-table-body');
-      borrowedBody.innerHTML = data.borrowedItems.length === 0
-        ? '<tr><td colspan="5" class="py-8 text-center text-slate-400">Tidak ada baterai yang sedang dipinjam</td></tr>'
-        : data.borrowedItems.map(item =>
-          '<tr class="hover:bg-slate-50">' +
-            '<td class="py-3 px-4 mono font-semibold text-slate-900">' + item.sfc + '</td>' +
-            '<td class="py-3 px-4 mono text-blue-600 font-medium">' + item.pallet_id + '</td>' +
-            '<td class="py-3 px-4 font-medium">' + item.borrowed_by + '</td>' +
-            '<td class="py-3 px-4 text-xs text-slate-500">' + item.updated_at + '</td>' +
-            '<td class="py-3 px-4 text-right">' +
-              '<button onclick="returnItem(\'' + item.sfc + '\')" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg">Kembalikan</button>' +
+        const tbody = document.getElementById('pallets-table-body');
+        tbody.innerHTML = data.pallets.map(p => {
+          let badge = '<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-rose-100 text-rose-700">SHORTAGE</span>';
+          if (p.status === 'ACTIVE') badge = '<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-blue-100 text-blue-700">ACTIVE</span>';
+          if (p.status === 'FULL') badge = '<span class="px-2.5 py-1 rounded-md text-xs font-bold bg-emerald-100 text-emerald-700">FULL</span>';
+
+          return '<tr class="hover:bg-slate-50 transition">' +
+            '<td class="py-3.5 px-4 font-bold mono text-slate-900">' + p.id + (p.status === 'ACTIVE' ? ' <span class="text-xs font-normal text-blue-600">(Aktif)</span>' : '') + '</td>' +
+            '<td class="py-3.5 px-4 font-semibold">' + p.active_count + ' / 120</td>' +
+            '<td class="py-3.5 px-4 text-amber-600 font-medium">' + p.borrowed_count + ' Unit</td>' +
+            '<td class="py-3.5 px-4">' + badge + '</td>' +
+            '<td class="py-3.5 px-4 text-slate-500 text-xs">' + p.created_at + '</td>' +
+            '<td class="py-3.5 px-4 text-right space-x-1.5">' +
+              '<button onclick="openPalletModal(\'' + p.id + '\')" class="bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Edit / Lihat Isi</button> ' +
+              '<a href="/api/export/' + p.id + '" class="inline-block bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-1.5 rounded-lg transition">Excel</a> ' +
+              '<button onclick="deletePallet(\'' + p.id + '\')" class="bg-rose-100 hover:bg-rose-200 text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">Hapus</button>' +
             '</td>' +
-          '</tr>'
-        ).join('');
+          '</tr>';
+        }).join('');
+
+        const borrowedBody = document.getElementById('borrowed-table-body');
+        borrowedBody.innerHTML = data.borrowedItems.length === 0
+          ? '<tr><td colspan="5" class="py-8 text-center text-slate-400">Tidak ada baterai yang sedang dipinjam</td></tr>'
+          : data.borrowedItems.map(item =>
+            '<tr class="hover:bg-slate-50">' +
+              '<td class="py-3 px-4 mono font-semibold text-slate-900">' + item.sfc + '</td>' +
+              '<td class="py-3 px-4 mono text-blue-600 font-medium">' + item.pallet_id + '</td>' +
+              '<td class="py-3 px-4 font-medium">' + item.borrowed_by + '</td>' +
+              '<td class="py-3 px-4 text-xs text-slate-500">' + item.updated_at + '</td>' +
+              '<td class="py-3 px-4 text-right">' +
+                '<button onclick="returnItem(\'' + item.sfc + '\')" class="bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg">Kembalikan</button>' +
+              '</td>' +
+            '</tr>'
+          ).join('');
+      } catch (err) {
+        console.error('Error load dashboard:', err);
+      }
     }
 
     async function handleSingleScan(e) {
@@ -760,7 +811,7 @@ const htmlPage = `<!DOCTYPE html>
       const data = await res.json();
 
       document.getElementById('modal-pallet-id').textContent = palletId;
-      renderBarcode('modal-barcode', palletId);
+      renderBarcode('modal-barcode-box', palletId, 48, 1.8);
 
       document.getElementById('modal-delete-pallet-btn').onclick = () => deletePallet(palletId, true);
 
@@ -830,6 +881,8 @@ const htmlPage = `<!DOCTYPE html>
         ).join('');
     }
 
+    // Langsung render saat halaman dimuat
+    renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
     window.addEventListener('DOMContentLoaded', loadDashboard);
   </script>
 </body>
