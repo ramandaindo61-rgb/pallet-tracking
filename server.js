@@ -474,6 +474,16 @@ function getDb() {
 
 let dbInitialized = false;
 
+async function ensureColumns(db, tableName, columnsDef) {
+  const info = await db.execute(`PRAGMA table_info(${tableName})`);
+  const existingCols = new Set(info.rows.map((r) => String(r.name)));
+  for (const [colName, colType] of columnsDef) {
+    if (!existingCols.has(colName)) {
+      await db.execute(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colType}`);
+    }
+  }
+}
+
 async function initDb() {
   if (dbInitialized) return;
   const db = getDb();
@@ -499,7 +509,42 @@ async function initDb() {
     )
   `);
 
-  const existing = await db.execute(`SELECT * FROM pallets ORDER BY id DESC LIMIT 1`);
+  // Migrasi otomatis jika tabel lama di Turso memiliki skema berbeda (misal belum ada kolom pallet_code)
+  await ensureColumns(db, 'pallets', [
+    ['pallet_code', 'TEXT'],
+    ['status', "TEXT DEFAULT 'ACTIVE'"],
+    ['created_at', 'TEXT']
+  ]);
+
+  await ensureColumns(db, 'batteries', [
+    ['sfc', 'TEXT'],
+    ['pallet_code', 'TEXT'],
+    ['status', "TEXT DEFAULT 'IN_PALLET'"],
+    ['division', "TEXT DEFAULT '-'"],
+    ['scanned_at', 'TEXT'],
+    ['updated_at', "TEXT DEFAULT '-'"]
+  ]);
+
+  // Jika tabel pallets lama memakai nama kolom 'code' atau 'pallet_id', salin ke pallet_code
+  const palInfo = await db.execute(`PRAGMA table_info(pallets)`);
+  const palCols = palInfo.rows.map((r) => String(r.name));
+  if (palCols.includes('code')) {
+    await db.execute(`UPDATE pallets SET pallet_code = code WHERE pallet_code IS NULL OR pallet_code = ''`);
+  } else if (palCols.includes('pallet_id')) {
+    await db.execute(`UPDATE pallets SET pallet_code = pallet_id WHERE pallet_code IS NULL OR pallet_code = ''`);
+  }
+
+  const batInfo = await db.execute(`PRAGMA table_info(batteries)`);
+  const batCols = batInfo.rows.map((r) => String(r.name));
+  if (batCols.includes('pallet_id') && batCols.includes('pallet_code')) {
+    await db.execute(`
+      UPDATE batteries
+      SET pallet_code = (SELECT p.pallet_code FROM pallets p WHERE p.id = batteries.pallet_id)
+      WHERE (pallet_code IS NULL OR pallet_code = '') AND pallet_id IS NOT NULL
+    `);
+  }
+
+  const existing = await db.execute(`SELECT * FROM pallets WHERE pallet_code IS NOT NULL AND pallet_code != '' ORDER BY id DESC LIMIT 1`);
   if (existing.rows.length === 0) {
     const now = getNowString();
     await db.execute({
@@ -522,12 +567,12 @@ function formatPalletCode(num) {
 }
 
 async function getOrCreateActivePallet(db) {
-  const activeRes = await db.execute(`SELECT * FROM pallets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1`);
+  const activeRes = await db.execute(`SELECT * FROM pallets WHERE status = 'ACTIVE' AND pallet_code IS NOT NULL AND pallet_code != '' ORDER BY id DESC LIMIT 1`);
   if (activeRes.rows.length > 0) {
     return activeRes.rows[0];
   }
 
-  const lastRes = await db.execute(`SELECT * FROM pallets ORDER BY id DESC LIMIT 1`);
+  const lastRes = await db.execute(`SELECT * FROM pallets WHERE pallet_code IS NOT NULL AND pallet_code != '' ORDER BY id DESC LIMIT 1`);
   let nextNum = 1;
   if (lastRes.rows.length > 0) {
     const match = String(lastRes.rows[0].pallet_code).match(/(\d+)$/);
@@ -620,6 +665,7 @@ app.get('/api/status', async (req, res) => {
              COALESCE(SUM(CASE WHEN b.status = 'IN_PALLET' THEN 1 ELSE 0 END), 0) as count
       FROM pallets p
       LEFT JOIN batteries b ON p.pallet_code = b.pallet_code
+      WHERE p.pallet_code IS NOT NULL AND p.pallet_code != ''
       GROUP BY p.id, p.pallet_code, p.status, p.created_at
       ORDER BY p.id DESC
     `);
@@ -630,8 +676,8 @@ app.get('/api/status', async (req, res) => {
       count,
       allPallets: allPalletsRes.rows.map((r) => ({
         pallet_code: r.pallet_code,
-        status: r.status,
-        created_at: r.created_at,
+        status: r.status || 'ACTIVE',
+        created_at: r.created_at || '-',
         count: Number(r.count || 0),
       })),
     });
@@ -964,6 +1010,7 @@ app.get('/api/export', async (req, res) => {
              COUNT(b.id) as total_count
       FROM pallets p
       LEFT JOIN batteries b ON p.pallet_code = b.pallet_code
+      WHERE p.pallet_code IS NOT NULL AND p.pallet_code != ''
       GROUP BY p.id, p.pallet_code, p.status, p.created_at
       ORDER BY p.id ASC
     `);
@@ -1025,7 +1072,6 @@ app.get('/api/export', async (req, res) => {
   }
 });
 
-// Sajikan halaman utama langsung tanpa bergantung pada path file eksternal di Vercel
 app.get('/', (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(HTML_PAGE);
