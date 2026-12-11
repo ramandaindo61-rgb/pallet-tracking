@@ -86,6 +86,33 @@ async function dbExecute(sql, args = []) {
 let dbInitialized = false;
 async function ensureDB() {
   if (dbInitialized) return;
+
+  // Auto-migrasi: Cek apakah tabel lama memiliki tipe kolom yang salah atau constraint foreign key lama
+  try {
+    const [pInfo, iInfo, fkList] = await dbBatch([
+      "PRAGMA table_info(pallets)",
+      "PRAGMA table_info(items)",
+      "PRAGMA foreign_key_list(items)"
+    ]);
+    const idCol = pInfo.rows.find(r => r.name === 'id');
+    const palletIdCol = iInfo.rows.find(r => r.name === 'pallet_id');
+    const hasOldSchema =
+      (idCol && String(idCol.type).toUpperCase() !== 'TEXT') ||
+      (palletIdCol && String(palletIdCol.type).toUpperCase() !== 'TEXT') ||
+      (fkList.rows && fkList.rows.length > 0);
+
+    if (hasOldSchema) {
+      await dbBatch([
+        "PRAGMA foreign_keys = OFF",
+        "DROP TABLE IF EXISTS items",
+        "DROP TABLE IF EXISTS pallets",
+        "PRAGMA foreign_keys = ON"
+      ]);
+    }
+  } catch (e) {
+    // Abaikan jika tabel belum ada
+  }
+
   await dbBatch([
     `CREATE TABLE IF NOT EXISTS pallets (
       id TEXT PRIMARY KEY,
@@ -104,7 +131,7 @@ async function ensureDB() {
 
   const existing = await dbExecute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (existing.rows.length === 0) {
-    await dbExecute("INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", ['PLT-0001']);
+    await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", ['PLT-0001']);
   }
   dbInitialized = true;
 }
@@ -113,7 +140,8 @@ async function getNextPalletId() {
   const res = await dbExecute("SELECT id FROM pallets ORDER BY id DESC LIMIT 1");
   if (res.rows.length === 0) return 'PLT-0001';
   const lastId = String(res.rows[0].id);
-  const num = parseInt(lastId.replace('PLT-', ''), 10) + 1;
+  const match = lastId.match(/(\d+)$/);
+  const num = match ? parseInt(match[1], 10) + 1 : 1;
   return `PLT-${String(num).padStart(4, '0')}`;
 }
 
@@ -138,7 +166,7 @@ app.get('/api/dashboard', async (req, res) => {
     let activePallet = palletsRes.rows.find(p => p.status === 'ACTIVE');
     if (!activePallet) {
       const nextId = await getNextPalletId();
-      await dbExecute("INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
+      await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
       const newRes = await dbExecute("SELECT id, status, created_at, 0 as active_count, 0 as borrowed_count FROM pallets WHERE id = ?", [nextId]);
       activePallet = newRes.rows[0];
       palletsRes.rows.unshift(activePallet);
@@ -166,7 +194,7 @@ app.post('/api/pallets/new', async (req, res) => {
     }
 
     const nextId = await getNextPalletId();
-    await dbExecute("INSERT INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
+    await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", [nextId]);
 
     res.json({ message: `Palet baru ${nextId} berhasil dibuat`, palletId: nextId });
   } catch (err) {
@@ -183,6 +211,11 @@ app.post('/api/items', async (req, res) => {
 
   try {
     await ensureDB();
+    const targetPallet = String(palletId || 'PLT-0001').trim().toUpperCase();
+
+    // Pastikan palletId induk selalu ada di tabel pallets
+    await dbExecute("INSERT OR IGNORE INTO pallets (id, status) VALUES (?, 'ACTIVE')", [targetPallet]);
+
     const uniqueSfcs = [...new Set(sfcs.map(s => String(s).trim().toUpperCase()).filter(Boolean))];
     if (uniqueSfcs.length === 0) {
       return res.status(400).json({ error: 'Tidak ada nomor SFC valid' });
@@ -198,14 +231,14 @@ app.post('/api/items', async (req, res) => {
     if (toInsert.length > 0) {
       const statements = toInsert.map(sfc => ({
         sql: "INSERT INTO items (sfc, pallet_id, status) VALUES (?, ?, 'IN_PALLET')",
-        args: [sfc, palletId]
+        args: [sfc, targetPallet]
       }));
       await dbBatch(statements);
     }
 
-    const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
+    const countRes = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [targetPallet]);
     if (Number(countRes.rows[0].cnt) >= 120) {
-      await dbExecute("UPDATE pallets SET status = 'FULL' WHERE id = ? AND status != 'ACTIVE'", [palletId]);
+      await dbExecute("UPDATE pallets SET status = 'FULL' WHERE id = ? AND status != 'ACTIVE'", [targetPallet]);
     }
 
     res.json({ added: toInsert.length, duplicates });
