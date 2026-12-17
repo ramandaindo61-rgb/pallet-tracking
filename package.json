@@ -1,0 +1,14 @@
+{
+  "name": "smart-pallet-tracking-advanced",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Smart Pallet Tracking with multi-SFC search, bulk deletion, and bulk pallet transfer",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "exceljs": "^4.4.0",
+    "express": "^4.21.2"
+  }
+}
