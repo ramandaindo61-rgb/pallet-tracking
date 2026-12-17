@@ -4,7 +4,7 @@ const ExcelJS = require('exceljs');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 // Koneksi Langsung ke Turso HTTP Pipeline API (Tanpa dependensi @libsql/client agar 100% bebas crash di Vercel)
 function getTursoConfig() {
@@ -484,51 +484,127 @@ app.post('/api/return', async (req, res) => {
   }
 });
 
-// 9A. Pencarian banyak SFC secara tepat (maksimal 5.000 nomor per batch).
-// Query dibagi menjadi kelompok kecil agar tidak melewati batas parameter SQLite/Turso.
-app.post('/api/search/bulk', async (req, res) => {
+// 9. Pencarian Global SFC
+app.get('/api/search/:sfc', async (req, res) => {
   try {
     await ensureDB();
-    const raw = Array.isArray(req.body.sfcs) ? req.body.sfcs : [];
-    const sfcs = [...new Set(raw.map(v => String(v || '').trim().toUpperCase()).filter(Boolean))];
-    if (!sfcs.length) return res.status(400).json({ error: 'Masukkan minimal satu nomor SFC.' });
-    if (sfcs.length > 5000) return res.status(413).json({ error: 'Maksimal 5.000 SFC per batch pencarian. Pecah file menjadi beberapa batch.' });
-
-    const found = [];
-    const foundSet = new Set();
-    for (let i = 0; i < sfcs.length; i += 300) {
-      const chunk = sfcs.slice(i, i + 300);
-      const placeholders = chunk.map(() => '?').join(',');
-      const result = await dbExecute(
-        `SELECT sfc, pallet_id, status, borrowed_by, created_at, updated_at FROM items WHERE sfc IN (${placeholders})`,
-        chunk
-      );
-      for (const row of result.rows) {
-        found.push(row);
-        foundSet.add(String(row.sfc).toUpperCase());
-      }
-    }
-    const notFound = sfcs.filter(sfc => !foundSet.has(sfc));
-    res.json({ requested: sfcs.length, found: found.length, notFoundCount: notFound.length, items: found, notFound });
+    const query = `%${req.params.sfc.trim().toUpperCase()}%`;
+    const result = await dbExecute("SELECT * FROM items WHERE sfc LIKE ? LIMIT 20", [query]);
+    res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// 9B. Pencarian teks/prefix lama tetap tersedia untuk kompatibilitas.
-app.get('/api/search/:sfc', async (req, res) => {
+
+// 9A. Operasi massal SFC: pencarian, hapus, dan transfer.
+// Batas 5.000 nomor per request; frontend mengirim antrean dalam batch kecil.
+function normalizeBulkSfcs(input) {
+  if (!Array.isArray(input)) return [];
+  return [...new Set(input.map(v => String(v || '').trim().toUpperCase()).filter(Boolean))];
+}
+
+async function fetchItemsBySfcs(sfcs) {
+  const found = new Map();
+  for (let i = 0; i < sfcs.length; i += 400) {
+    const chunk = sfcs.slice(i, i + 400);
+    const result = await dbExecute(
+      `SELECT sfc, pallet_id, status, borrowed_by, updated_at, created_at FROM items WHERE sfc IN (${chunk.map(() => '?').join(',')})`,
+      chunk
+    );
+    result.rows.forEach(row => found.set(String(row.sfc).toUpperCase(), row));
+  }
+  return found;
+}
+
+app.post('/api/items/bulk-search', async (req, res) => {
   try {
     await ensureDB();
-    const term = String(req.params.sfc || '').trim().toUpperCase();
-    if (!term) return res.json([]);
-    const result = await dbExecute(
-      "SELECT sfc, pallet_id, status, borrowed_by, created_at, updated_at FROM items WHERE sfc LIKE ? OR pallet_id LIKE ? OR borrowed_by LIKE ? ORDER BY sfc LIMIT 200",
-      [`%${term}%`, `%${term}%`, `%${term}%`]
-    );
-    res.json(result.rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+    const sfcs = normalizeBulkSfcs(req.body?.sfcs);
+    if (!sfcs.length) return res.status(400).json({ error: 'Masukkan minimal satu nomor SFC.' });
+    if (sfcs.length > 5000) return res.status(413).json({ error: 'Maksimal 5.000 SFC per batch.' });
+    const foundMap = await fetchItemsBySfcs(sfcs);
+    const found = sfcs.map(sfc => foundMap.get(sfc)).filter(Boolean);
+    const notFound = sfcs.filter(sfc => !foundMap.has(sfc));
+    res.json({ requested: sfcs.length, found: found.length, notFound: notFound.length, items: found, notFoundSfcs: notFound });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/items/bulk-delete', async (req, res) => {
+  try {
+    await ensureDB();
+    const sfcs = normalizeBulkSfcs(req.body?.sfcs);
+    if (!sfcs.length) return res.status(400).json({ error: 'Masukkan minimal satu nomor SFC.' });
+    if (sfcs.length > 5000) return res.status(413).json({ error: 'Maksimal 5.000 SFC per batch.' });
+    const foundMap = await fetchItemsBySfcs(sfcs);
+    const existing = sfcs.map(sfc => foundMap.get(sfc)).filter(Boolean);
+    const notFound = sfcs.filter(sfc => !foundMap.has(sfc));
+    for (let i = 0; i < existing.length; i += 100) {
+      const chunk = existing.slice(i, i + 100);
+      await dbBatch(chunk.map(item => ({
+        sql: "INSERT INTO audit_logs (action, sfc, from_pallet, details, created_at) VALUES ('BULK_DELETE', ?, ?, 'SFC dihapus melalui penghapusan massal', datetime('now', '+7 hours'))",
+        args: [item.sfc, item.pallet_id]
+      })));
+    }
+    const affectedPallets = [...new Set(existing.map(item => item.pallet_id))];
+    for (let i = 0; i < sfcs.length; i += 400) {
+      const chunk = sfcs.slice(i, i + 400);
+      await dbExecute(`DELETE FROM items WHERE sfc IN (${chunk.map(() => '?').join(',')})`, chunk);
+    }
+    for (const palletId of affectedPallets) {
+      const count = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
+      if (Number(count.rows[0]?.cnt || 0) < 120) {
+        await dbExecute("UPDATE pallets SET status = 'SHORTAGE' WHERE id = ? AND status = 'FULL'", [palletId]);
+      }
+    }
+    res.json({ requested: sfcs.length, deleted: existing.length, notFound: notFound.length, deletedItems: existing.map(item => ({ sfc: item.sfc, pallet_id: item.pallet_id, status: 'DELETED' })), notFoundSfcs: notFound });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/items/bulk-transfer', async (req, res) => {
+  try {
+    await ensureDB();
+    const sfcs = normalizeBulkSfcs(req.body?.sfcs);
+    const target = String(req.body?.targetPallet || '').trim().toUpperCase();
+    if (!sfcs.length || !target) return res.status(400).json({ error: 'Masukkan SFC dan palet tujuan.' });
+    if (sfcs.length > 5000) return res.status(413).json({ error: 'Maksimal 5.000 SFC per batch.' });
+    const targetInfo = await dbExecute('SELECT id FROM pallets WHERE id = ?', [target]);
+    if (!targetInfo.rows.length) return res.status(404).json({ error: `Palet tujuan ${target} tidak ditemukan.` });
+    const targetCount = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [target]);
+    let slots = Math.max(0, 120 - Number(targetCount.rows[0]?.cnt || 0));
+    const foundMap = await fetchItemsBySfcs(sfcs);
+    const notFound = [], borrowed = [], alreadyThere = [], full = [], moved = [];
+    const changes = [];
+    for (const sfc of sfcs) {
+      const item = foundMap.get(sfc);
+      if (!item) { notFound.push(sfc); continue; }
+      if (item.status === 'BORROWED') { borrowed.push(sfc); continue; }
+      if (item.pallet_id === target) { alreadyThere.push(sfc); continue; }
+      if (slots <= 0) { full.push(sfc); continue; }
+      changes.push({ sfc, from: item.pallet_id });
+      moved.push(sfc);
+      slots -= 1;
+    }
+    for (let i = 0; i < changes.length; i += 100) {
+      const chunk = changes.slice(i, i + 100);
+      await dbBatch(chunk.map(item => ({
+        sql: "UPDATE items SET pallet_id = ?, updated_at = datetime('now', '+7 hours') WHERE sfc = ? AND status = 'IN_PALLET'",
+        args: [target, item.sfc]
+      })));
+      await dbBatch(chunk.map(item => ({
+        sql: "INSERT INTO audit_logs (action, sfc, from_pallet, to_pallet, details, created_at) VALUES ('BULK_TRANSFER', ?, ?, ?, 'SFC dipindahkan melalui transfer massal', datetime('now', '+7 hours'))",
+        args: [item.sfc, item.from, target]
+      })));
+    }
+    const sourcePallets = [...new Set(changes.map(x => x.from))];
+    for (const palletId of sourcePallets) {
+      const count = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [palletId]);
+      if (Number(count.rows[0]?.cnt || 0) < 120) await dbExecute("UPDATE pallets SET status = 'SHORTAGE' WHERE id = ? AND status = 'FULL'", [palletId]);
+    }
+    const finalTargetCount = await dbExecute("SELECT COUNT(*) as cnt FROM items WHERE pallet_id = ? AND status = 'IN_PALLET'", [target]);
+    if (Number(finalTargetCount.rows[0]?.cnt || 0) >= 120) await dbExecute("UPDATE pallets SET status = 'FULL' WHERE id = ? AND status != 'ACTIVE'", [target]);
+    res.json({ requested: sfcs.length, moved: moved.length, notFound: notFound.length, borrowed: borrowed.length, alreadyThere: alreadyThere.length, capacitySkipped: full.length, targetPallet: target, movedSfcs: moved, notFoundSfcs: notFound, borrowedSfcs: borrowed, capacitySkippedSfcs: full });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // 10. Ekspor Excel profesional multi-sheet
@@ -630,6 +706,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
         <button onclick="switchTab('operasional')" id="tab-operasional" class="tab-btn bg-blue-600 text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Operasional</button>
         <button onclick="switchTab('peminjaman')" id="tab-peminjaman" class="tab-btn text-slate-300 hover:text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Log Peminjaman</button>
         <button onclick="switchTab('pencarian')" id="tab-pencarian" class="tab-btn text-slate-300 hover:text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Lacak SFC</button>
+        <button onclick="switchTab('massal')" id="tab-massal" class="tab-btn text-slate-300 hover:text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Kelola Massal</button>
       </div>
     </div>
   </nav>
@@ -808,21 +885,42 @@ const htmlPage = String.raw`<!DOCTYPE html>
     </div>
 
     <div id="view-pencarian" class="hidden space-y-6">
-      <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4 max-w-5xl mx-auto">
-        <div>
-          <h3 class="text-lg font-bold text-slate-900">Advanced Multi-SFC Search</h3>
-          <p class="text-xs text-slate-500 mt-1">Cari banyak nomor sekaligus di seluruh palet, termasuk status peminjaman. Pisahkan nomor dengan Enter, koma, spasi, atau titik koma.</p>
-        </div>
-        <textarea id="global-search-input" rows="5" placeholder="Tempel daftar SFC di sini...&#10;001CBLU200000NGC99997348&#10;001CBLU200000NGC99887725" class="w-full mono text-sm px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none"></textarea>
-        <div class="flex flex-wrap items-center gap-3">
-          <input type="file" id="global-search-file" accept=".txt,.csv" onchange="loadSearchFile(event)" class="text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700" />
-          <button id="global-search-btn" onclick="searchSFC()" class="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-5 py-2.5 rounded-xl text-sm">Cari Semua SFC</button>
-          <button onclick="clearGlobalSearch()" class="bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold px-4 py-2.5 rounded-xl text-sm">Reset</button>
-        </div>
-        <p class="text-xs text-slate-500">Batas 5.000 nomor per batch. Untuk daftar yang lebih besar, pecah file menjadi beberapa batch.</p>
-        <div id="search-summary" class="text-sm font-semibold text-slate-700"></div>
+      <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-6 space-y-4 max-w-3xl mx-auto">
+        <h3 class="text-lg font-bold text-slate-900">Pencarian Cepat Nomor SFC</h3>
+        <p class="text-xs text-slate-500">Ketik sebagian atau seluruh nomor SFC untuk mengetahui lokasi palet dan statusnya</p>
+        <input type="text" id="global-search-input" onkeyup="searchSFC(this.value)" placeholder="Masukkan nomor SFC (misal: SFC261126...)" class="w-full mono text-sm px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" />
         <div id="search-results" class="divide-y divide-slate-100 pt-2"></div>
-        <div id="search-not-found" class="text-xs text-slate-500"></div>
+      </div>
+    </div>
+
+    <div id="view-massal" class="hidden space-y-6">
+      <div class="rounded-3xl bg-gradient-to-r from-slate-950 via-blue-950 to-indigo-900 p-6 md:p-8 text-white shadow-lg">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div><span class="text-xs font-semibold uppercase tracking-[.18em] text-blue-200">Enterprise tools</span><h2 class="text-2xl md:text-3xl font-bold mt-2">Pusat Kelola Multi-SFC</h2><p class="text-sm text-blue-100/80 mt-2 max-w-2xl">Cari, hapus, dan pindahkan banyak baterai dalam satu alur. Tempel daftar barcode atau unggah file TXT/CSV.</p></div>
+          <div class="rounded-2xl bg-white/10 border border-white/15 px-4 py-3"><div class="text-xs text-blue-100">Mode pemrosesan</div><div class="font-bold">Batch aman database</div></div>
+        </div>
+      </div>
+      <div class="grid grid-cols-1 xl:grid-cols-5 gap-6">
+        <div class="xl:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
+          <div><h3 class="font-bold text-slate-900">Pengaturan operasi</h3><p class="text-xs text-slate-500 mt-1">Pilih tindakan yang akan dilakukan pada daftar SFC.</p></div>
+          <label class="block text-xs font-semibold text-slate-600">Jenis operasi</label>
+          <select id="multi-operation" onchange="updateBulkOperationUI()" class="w-full rounded-xl border border-slate-300 px-3 py-3 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+            <option value="search">🔎 Pencarian banyak SFC</option><option value="delete">🗑️ Hapus banyak SFC</option><option value="transfer">↗️ Pindahkan ke palet tujuan</option>
+          </select>
+          <div id="multi-target-wrap" class="hidden space-y-1"><label class="block text-xs font-semibold text-slate-600">ID palet tujuan</label><input id="multi-target-pallet" type="text" placeholder="Contoh: PLT-0002" class="w-full mono rounded-xl border border-slate-300 px-3 py-3 text-sm uppercase focus:ring-2 focus:ring-indigo-500 outline-none"/><p class="text-xs text-slate-400">Palet tujuan harus sudah terdaftar. Kapasitas maksimal 120 SFC aktif.</p></div>
+          <div class="rounded-xl border border-blue-100 bg-blue-50 p-3 text-xs text-blue-900"><strong>Tips:</strong> Scanner barcode umumnya mengirim Enter. Setiap SFC dapat dipisahkan dengan baris baru, spasi, koma, titik koma, atau tab.</div>
+          <div class="space-y-1"><label class="block text-xs font-semibold text-slate-600">Upload daftar SFC (.TXT / .CSV)</label><input id="multi-sfc-file" type="file" accept=".txt,.csv,text/plain,text/csv" onchange="loadMultiSfcFile(event)" class="w-full text-xs file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:font-semibold file:text-slate-700"/></div>
+          <button id="multi-run-btn" onclick="runMultiSfcOperation()" class="w-full rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 shadow-sm transition">Jalankan Operasi</button>
+          <div id="multi-progress-wrap" class="hidden space-y-2"><div class="flex justify-between text-xs text-slate-500"><span id="multi-progress-label">Menyiapkan...</span><span id="multi-progress-value">0%</span></div><div class="h-2 rounded-full bg-slate-100 overflow-hidden"><div id="multi-progress-bar" class="h-full bg-blue-600 rounded-full" style="width:0%"></div></div></div>
+          <p class="text-[11px] leading-relaxed text-slate-400">Data diproses berurutan per batch hingga 1.000 SFC per permintaan. Untuk daftar sangat besar, unggah file berukuran wajar dan biarkan tab tetap terbuka sampai selesai.</p>
+        </div>
+        <div class="xl:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2"><div><h3 class="font-bold text-slate-900">Daftar nomor SFC</h3><p class="text-xs text-slate-500">Paste banyak nomor sekaligus di bawah ini.</p></div><span id="multi-input-count" class="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">0 SFC</span></div>
+          <textarea id="multi-sfc-input" oninput="updateMultiInputCount()" rows="13" placeholder="001CBLU200000NGC99997348&#10;001CBLU200000NGC99887725&#10;001CBLU200000NGC99790057&#10;&#10;Tempel ratusan atau ribuan nomor SFC di sini..." class="w-full mono text-sm leading-6 rounded-xl border border-slate-300 p-4 focus:ring-2 focus:ring-blue-500 outline-none"></textarea>
+          <div class="flex flex-wrap items-center justify-between gap-2"><span class="text-xs text-slate-400">Duplikat otomatis disatukan sebelum diproses.</span><button onclick="clearMultiSfcInput()" class="text-xs font-semibold text-slate-500 hover:text-rose-600">Bersihkan daftar</button></div>
+          <div id="multi-summary" class="hidden grid grid-cols-2 md:grid-cols-4 gap-3"></div>
+          <div id="multi-results" class="hidden space-y-2"><div class="flex items-center justify-between gap-2"><h4 class="text-sm font-bold text-slate-800">Hasil operasi</h4><button id="multi-export-btn" onclick="exportMultiResults()" class="text-xs font-semibold text-blue-600 hover:text-blue-800">Unduh hasil CSV</button></div><div class="max-h-80 overflow-auto border border-slate-200 rounded-xl"><table class="w-full text-left text-xs"><thead class="sticky top-0 bg-slate-50 text-slate-500"><tr><th class="p-3">Nomor SFC</th><th class="p-3">Lokasi Palet</th><th class="p-3">Status / Hasil</th></tr></thead><tbody id="multi-results-body" class="divide-y divide-slate-100"></tbody></table></div><p id="multi-results-note" class="text-[11px] text-slate-400"></p></div>
+        </div>
       </div>
     </div>
 
@@ -948,7 +1046,7 @@ const htmlPage = String.raw`<!DOCTYPE html>
     }
 
     function switchTab(tabName) {
-      ['operasional', 'peminjaman', 'pencarian'].forEach(t => {
+      ['operasional', 'peminjaman', 'pencarian', 'massal'].forEach(t => {
         document.getElementById('view-' + t).classList.add('hidden');
         document.getElementById('tab-' + t).classList.remove('bg-blue-600', 'text-white');
         document.getElementById('tab-' + t).classList.add('text-slate-300');
@@ -959,7 +1057,137 @@ const htmlPage = String.raw`<!DOCTYPE html>
     }
 
     async function loadDashboard() {
-      renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
+  
+    let multiResultRows = [];
+    function parseMultiSfcList(raw) {
+      return [...new Set(String(raw || '').toUpperCase().split(/[\s,;]+/).map(v => v.trim()).filter(Boolean))];
+    }
+    function updateMultiInputCount() {
+      const count = parseMultiSfcList(document.getElementById('multi-sfc-input').value).length;
+      document.getElementById('multi-input-count').textContent = count.toLocaleString('id-ID') + ' SFC unik';
+    }
+    function clearMultiSfcInput() {
+      document.getElementById('multi-sfc-input').value = '';
+      document.getElementById('multi-sfc-file').value = '';
+      updateMultiInputCount();
+    }
+    function loadMultiSfcFile(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = e => {
+        const input = document.getElementById('multi-sfc-input');
+        input.value = (input.value.trim() ? input.value.trim() + '\n' : '') + String(e.target.result || '');
+        updateMultiInputCount();
+        showToast(file.name + ' berhasil dimuat.');
+      };
+      reader.onerror = () => showToast('File tidak dapat dibaca.', 'error');
+      reader.readAsText(file);
+    }
+    function updateBulkOperationUI() {
+      const op = document.getElementById('multi-operation').value;
+      document.getElementById('multi-target-wrap').classList.toggle('hidden', op !== 'transfer');
+      const btn = document.getElementById('multi-run-btn');
+      btn.textContent = op === 'search' ? '🔎 Cari Semua SFC' : op === 'delete' ? '🗑️ Hapus Semua SFC Terpilih' : '↗️ Pindahkan Semua SFC';
+      btn.className = 'w-full rounded-xl text-white font-semibold py-3 shadow-sm transition ' + (op === 'delete' ? 'bg-rose-600 hover:bg-rose-700' : op === 'transfer' ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-blue-600 hover:bg-blue-700');
+    }
+    function setMultiProgress(done, total) {
+      const wrap = document.getElementById('multi-progress-wrap');
+      wrap.classList.remove('hidden');
+      const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
+      document.getElementById('multi-progress-label').textContent = done.toLocaleString('id-ID') + ' / ' + total.toLocaleString('id-ID') + ' SFC diproses';
+      document.getElementById('multi-progress-value').textContent = pct + '%';
+      document.getElementById('multi-progress-bar').style.width = pct + '%';
+    }
+    function renderMultiResults(rows, note) {
+      multiResultRows = rows || [];
+      const wrap = document.getElementById('multi-results');
+      const body = document.getElementById('multi-results-body');
+      wrap.classList.remove('hidden');
+      body.innerHTML = multiResultRows.slice(0, 300).map(row => '<tr><td class="p-3 mono font-semibold">' + escapeHtml(row.sfc || '') + '</td><td class="p-3">' + escapeHtml(row.pallet_id || row.targetPallet || '-') + '</td><td class="p-3">' + escapeHtml(row.result || (row.status === 'BORROWED' ? 'Dipinjam: ' + (row.borrowed_by || '-') : row.status === 'IN_PALLET' ? 'Di Palet' : row.status || '-')) + '</td></tr>').join('');
+      if (!multiResultRows.length) body.innerHTML = '<tr><td colspan="3" class="p-4 text-center text-slate-400">Tidak ada data hasil untuk ditampilkan.</td></tr>';
+      document.getElementById('multi-results-note').textContent = note + (multiResultRows.length > 300 ? ' Tampilan dibatasi 300 baris pertama; file CSV memuat seluruh hasil yang dikumpulkan.' : '');
+      document.getElementById('multi-export-btn').classList.toggle('hidden', !multiResultRows.length);
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function showMultiSummary(cards) {
+      const el = document.getElementById('multi-summary');
+      el.classList.remove('hidden');
+      el.innerHTML = cards.map(card => '<div class="rounded-xl border border-slate-200 bg-slate-50 p-3"><div class="text-[11px] text-slate-500">' + escapeHtml(card.label) + '</div><div class="text-xl font-bold text-slate-900 mt-1">' + Number(card.value || 0).toLocaleString('id-ID') + '</div></div>').join('');
+    }
+    async function runMultiSfcOperation() {
+      const sfcs = parseMultiSfcList(document.getElementById('multi-sfc-input').value);
+      const op = document.getElementById('multi-operation').value;
+      const targetPallet = document.getElementById('multi-target-pallet').value.trim().toUpperCase();
+      if (!sfcs.length) return showToast('Masukkan atau unggah daftar SFC terlebih dahulu.', 'error');
+      if (op === 'transfer' && !targetPallet) return showToast('Isi ID palet tujuan terlebih dahulu.', 'error');
+      if (op === 'delete' && !confirm('PERINGATAN: Anda akan menghapus ' + sfcs.length.toLocaleString('id-ID') + ' nomor SFC dari database. Riwayat audit akan disimpan. Lanjutkan?')) return;
+      if (op === 'delete' && prompt('Ketik HAPUS untuk mengonfirmasi penghapusan massal:') !== 'HAPUS') return showToast('Penghapusan dibatalkan.');
+      if (op === 'transfer' && !confirm('Pindahkan SFC yang memenuhi syarat ke ' + targetPallet + '? Palet tujuan memiliki kapasitas maksimum 120 unit aktif.')) return;
+      const btn = document.getElementById('multi-run-btn');
+      btn.disabled = true; btn.classList.add('opacity-60');
+      document.getElementById('multi-summary').classList.add('hidden');
+      document.getElementById('multi-results').classList.add('hidden');
+      document.getElementById('multi-progress-wrap').classList.remove('hidden');
+      const totals = { found:0, notFound:0, deleted:0, moved:0, borrowed:0, alreadyThere:0, capacitySkipped:0 };
+      const rows = [];
+      try {
+        const endpoint = op === 'search' ? '/api/items/bulk-search' : op === 'delete' ? '/api/items/bulk-delete' : '/api/items/bulk-transfer';
+        const chunkSize = 1000;
+        for (let i = 0; i < sfcs.length; i += chunkSize) {
+          const chunk = sfcs.slice(i, i + chunkSize);
+          const response = await fetch(endpoint, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ sfcs:chunk, targetPallet }) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'Operasi batch gagal.');
+          if (op === 'search') {
+            totals.found += data.found; totals.notFound += data.notFound;
+            data.items.forEach(item => rows.push({ sfc:item.sfc, pallet_id:item.pallet_id, status:item.status, borrowed_by:item.borrowed_by }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+          } else if (op === 'delete') {
+            totals.deleted += data.deleted; totals.notFound += data.notFound;
+            (data.deletedItems || []).forEach(item => rows.push({ sfc:item.sfc, pallet_id:item.pallet_id, result:'Berhasil dihapus' }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+          } else {
+            totals.moved += data.moved; totals.notFound += data.notFound; totals.borrowed += data.borrowed; totals.alreadyThere += data.alreadyThere; totals.capacitySkipped += data.capacitySkipped;
+            (data.movedSfcs || []).forEach(sfc => rows.push({ sfc, pallet_id:targetPallet, result:'Berhasil dipindahkan' }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+            data.borrowedSfcs.forEach(sfc => rows.push({ sfc, result:'Sedang dipinjam - tidak dipindahkan' }));
+            data.capacitySkippedSfcs.forEach(sfc => rows.push({ sfc, result:'Kapasitas palet tujuan penuh' }));
+          }
+          setMultiProgress(Math.min(i + chunk.length, sfcs.length), sfcs.length);
+        }
+        if (op === 'search') {
+          const foundRows = rows.filter(r => r.pallet_id);
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Ditemukan',value:totals.found},{label:'Tidak ditemukan',value:totals.notFound},{label:'Hasil',value:rows.length}]);
+          renderMultiResults(foundRows.concat(rows.filter(r => !r.pallet_id)), 'Pencarian selesai.');
+        } else if (op === 'delete') {
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Berhasil dihapus',value:totals.deleted},{label:'Tidak ditemukan',value:totals.notFound}]);
+          renderMultiResults(rows, 'Penghapusan selesai. Data yang dihapus tercatat di audit log.');
+        } else {
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Berhasil dipindahkan',value:totals.moved},{label:'Sedang dipinjam',value:totals.borrowed},{label:'Tidak dipindahkan',value:totals.notFound + totals.alreadyThere + totals.capacitySkipped}]);
+          renderMultiResults(rows, 'Transfer selesai ke ' + targetPallet + '. SFC yang sudah berada di palet tujuan tidak dipindahkan ulang.');
+        }
+        showToast('Operasi selesai untuk ' + sfcs.length.toLocaleString('id-ID') + ' SFC.');
+        loadDashboard();
+      } catch (err) {
+        showToast('Operasi terhenti: ' + err.message + '. Jalankan kembali untuk sisa data yang belum diproses.', 'error');
+      } finally {
+        btn.disabled = false; btn.classList.remove('opacity-60');
+      }
+    }
+    function exportMultiResults() {
+      if (!multiResultRows.length) return;
+      const columns = ['sfc','pallet_id','status','borrowed_by','result'];
+      const csv = [columns.join(','), ...multiResultRows.map(row => columns.map(key => '"' + String(row[key] ?? '').replace(/"/g,'""') + '"').join(','))].join('\r\n');
+      const blob = new Blob(['\uFEFF' + csv], {type:'text/csv;charset=utf-8;'});
+      const url = URL.createObjectURL(blob); const a = document.createElement('a');
+      a.href = url; a.download = 'hasil_multi_sfc_' + new Date().toISOString().slice(0,10) + '.csv'; a.click(); URL.revokeObjectURL(url);
+    }
+
+    updateBulkOperationUI();
+    renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
 
       try {
         const res = await fetch('/api/dashboard');
@@ -993,7 +1221,137 @@ const htmlPage = String.raw`<!DOCTYPE html>
         const percent = Math.min(100, Math.round((activeCount / 120) * 100));
         document.getElementById('capacity-bar').style.width = percent + '%';
 
-        renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
+    
+    let multiResultRows = [];
+    function parseMultiSfcList(raw) {
+      return [...new Set(String(raw || '').toUpperCase().split(/[\s,;]+/).map(v => v.trim()).filter(Boolean))];
+    }
+    function updateMultiInputCount() {
+      const count = parseMultiSfcList(document.getElementById('multi-sfc-input').value).length;
+      document.getElementById('multi-input-count').textContent = count.toLocaleString('id-ID') + ' SFC unik';
+    }
+    function clearMultiSfcInput() {
+      document.getElementById('multi-sfc-input').value = '';
+      document.getElementById('multi-sfc-file').value = '';
+      updateMultiInputCount();
+    }
+    function loadMultiSfcFile(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = e => {
+        const input = document.getElementById('multi-sfc-input');
+        input.value = (input.value.trim() ? input.value.trim() + '\n' : '') + String(e.target.result || '');
+        updateMultiInputCount();
+        showToast(file.name + ' berhasil dimuat.');
+      };
+      reader.onerror = () => showToast('File tidak dapat dibaca.', 'error');
+      reader.readAsText(file);
+    }
+    function updateBulkOperationUI() {
+      const op = document.getElementById('multi-operation').value;
+      document.getElementById('multi-target-wrap').classList.toggle('hidden', op !== 'transfer');
+      const btn = document.getElementById('multi-run-btn');
+      btn.textContent = op === 'search' ? '🔎 Cari Semua SFC' : op === 'delete' ? '🗑️ Hapus Semua SFC Terpilih' : '↗️ Pindahkan Semua SFC';
+      btn.className = 'w-full rounded-xl text-white font-semibold py-3 shadow-sm transition ' + (op === 'delete' ? 'bg-rose-600 hover:bg-rose-700' : op === 'transfer' ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-blue-600 hover:bg-blue-700');
+    }
+    function setMultiProgress(done, total) {
+      const wrap = document.getElementById('multi-progress-wrap');
+      wrap.classList.remove('hidden');
+      const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
+      document.getElementById('multi-progress-label').textContent = done.toLocaleString('id-ID') + ' / ' + total.toLocaleString('id-ID') + ' SFC diproses';
+      document.getElementById('multi-progress-value').textContent = pct + '%';
+      document.getElementById('multi-progress-bar').style.width = pct + '%';
+    }
+    function renderMultiResults(rows, note) {
+      multiResultRows = rows || [];
+      const wrap = document.getElementById('multi-results');
+      const body = document.getElementById('multi-results-body');
+      wrap.classList.remove('hidden');
+      body.innerHTML = multiResultRows.slice(0, 300).map(row => '<tr><td class="p-3 mono font-semibold">' + escapeHtml(row.sfc || '') + '</td><td class="p-3">' + escapeHtml(row.pallet_id || row.targetPallet || '-') + '</td><td class="p-3">' + escapeHtml(row.result || (row.status === 'BORROWED' ? 'Dipinjam: ' + (row.borrowed_by || '-') : row.status === 'IN_PALLET' ? 'Di Palet' : row.status || '-')) + '</td></tr>').join('');
+      if (!multiResultRows.length) body.innerHTML = '<tr><td colspan="3" class="p-4 text-center text-slate-400">Tidak ada data hasil untuk ditampilkan.</td></tr>';
+      document.getElementById('multi-results-note').textContent = note + (multiResultRows.length > 300 ? ' Tampilan dibatasi 300 baris pertama; file CSV memuat seluruh hasil yang dikumpulkan.' : '');
+      document.getElementById('multi-export-btn').classList.toggle('hidden', !multiResultRows.length);
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function showMultiSummary(cards) {
+      const el = document.getElementById('multi-summary');
+      el.classList.remove('hidden');
+      el.innerHTML = cards.map(card => '<div class="rounded-xl border border-slate-200 bg-slate-50 p-3"><div class="text-[11px] text-slate-500">' + escapeHtml(card.label) + '</div><div class="text-xl font-bold text-slate-900 mt-1">' + Number(card.value || 0).toLocaleString('id-ID') + '</div></div>').join('');
+    }
+    async function runMultiSfcOperation() {
+      const sfcs = parseMultiSfcList(document.getElementById('multi-sfc-input').value);
+      const op = document.getElementById('multi-operation').value;
+      const targetPallet = document.getElementById('multi-target-pallet').value.trim().toUpperCase();
+      if (!sfcs.length) return showToast('Masukkan atau unggah daftar SFC terlebih dahulu.', 'error');
+      if (op === 'transfer' && !targetPallet) return showToast('Isi ID palet tujuan terlebih dahulu.', 'error');
+      if (op === 'delete' && !confirm('PERINGATAN: Anda akan menghapus ' + sfcs.length.toLocaleString('id-ID') + ' nomor SFC dari database. Riwayat audit akan disimpan. Lanjutkan?')) return;
+      if (op === 'delete' && prompt('Ketik HAPUS untuk mengonfirmasi penghapusan massal:') !== 'HAPUS') return showToast('Penghapusan dibatalkan.');
+      if (op === 'transfer' && !confirm('Pindahkan SFC yang memenuhi syarat ke ' + targetPallet + '? Palet tujuan memiliki kapasitas maksimum 120 unit aktif.')) return;
+      const btn = document.getElementById('multi-run-btn');
+      btn.disabled = true; btn.classList.add('opacity-60');
+      document.getElementById('multi-summary').classList.add('hidden');
+      document.getElementById('multi-results').classList.add('hidden');
+      document.getElementById('multi-progress-wrap').classList.remove('hidden');
+      const totals = { found:0, notFound:0, deleted:0, moved:0, borrowed:0, alreadyThere:0, capacitySkipped:0 };
+      const rows = [];
+      try {
+        const endpoint = op === 'search' ? '/api/items/bulk-search' : op === 'delete' ? '/api/items/bulk-delete' : '/api/items/bulk-transfer';
+        const chunkSize = 1000;
+        for (let i = 0; i < sfcs.length; i += chunkSize) {
+          const chunk = sfcs.slice(i, i + chunkSize);
+          const response = await fetch(endpoint, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ sfcs:chunk, targetPallet }) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'Operasi batch gagal.');
+          if (op === 'search') {
+            totals.found += data.found; totals.notFound += data.notFound;
+            data.items.forEach(item => rows.push({ sfc:item.sfc, pallet_id:item.pallet_id, status:item.status, borrowed_by:item.borrowed_by }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+          } else if (op === 'delete') {
+            totals.deleted += data.deleted; totals.notFound += data.notFound;
+            (data.deletedItems || []).forEach(item => rows.push({ sfc:item.sfc, pallet_id:item.pallet_id, result:'Berhasil dihapus' }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+          } else {
+            totals.moved += data.moved; totals.notFound += data.notFound; totals.borrowed += data.borrowed; totals.alreadyThere += data.alreadyThere; totals.capacitySkipped += data.capacitySkipped;
+            (data.movedSfcs || []).forEach(sfc => rows.push({ sfc, pallet_id:targetPallet, result:'Berhasil dipindahkan' }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+            data.borrowedSfcs.forEach(sfc => rows.push({ sfc, result:'Sedang dipinjam - tidak dipindahkan' }));
+            data.capacitySkippedSfcs.forEach(sfc => rows.push({ sfc, result:'Kapasitas palet tujuan penuh' }));
+          }
+          setMultiProgress(Math.min(i + chunk.length, sfcs.length), sfcs.length);
+        }
+        if (op === 'search') {
+          const foundRows = rows.filter(r => r.pallet_id);
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Ditemukan',value:totals.found},{label:'Tidak ditemukan',value:totals.notFound},{label:'Hasil',value:rows.length}]);
+          renderMultiResults(foundRows.concat(rows.filter(r => !r.pallet_id)), 'Pencarian selesai.');
+        } else if (op === 'delete') {
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Berhasil dihapus',value:totals.deleted},{label:'Tidak ditemukan',value:totals.notFound}]);
+          renderMultiResults(rows, 'Penghapusan selesai. Data yang dihapus tercatat di audit log.');
+        } else {
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Berhasil dipindahkan',value:totals.moved},{label:'Sedang dipinjam',value:totals.borrowed},{label:'Tidak dipindahkan',value:totals.notFound + totals.alreadyThere + totals.capacitySkipped}]);
+          renderMultiResults(rows, 'Transfer selesai ke ' + targetPallet + '. SFC yang sudah berada di palet tujuan tidak dipindahkan ulang.');
+        }
+        showToast('Operasi selesai untuk ' + sfcs.length.toLocaleString('id-ID') + ' SFC.');
+        loadDashboard();
+      } catch (err) {
+        showToast('Operasi terhenti: ' + err.message + '. Jalankan kembali untuk sisa data yang belum diproses.', 'error');
+      } finally {
+        btn.disabled = false; btn.classList.remove('opacity-60');
+      }
+    }
+    function exportMultiResults() {
+      if (!multiResultRows.length) return;
+      const columns = ['sfc','pallet_id','status','borrowed_by','result'];
+      const csv = [columns.join(','), ...multiResultRows.map(row => columns.map(key => '"' + String(row[key] ?? '').replace(/"/g,'""') + '"').join(','))].join('\r\n');
+      const blob = new Blob(['\uFEFF' + csv], {type:'text/csv;charset=utf-8;'});
+      const url = URL.createObjectURL(blob); const a = document.createElement('a');
+      a.href = url; a.download = 'hasil_multi_sfc_' + new Date().toISOString().slice(0,10) + '.csv'; a.click(); URL.revokeObjectURL(url);
+    }
+
+    updateBulkOperationUI();
+    renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
 
         let totalItems = 0;
         let totalBorrowed = 0;
@@ -1202,15 +1560,9 @@ const htmlPage = String.raw`<!DOCTYPE html>
       const tbody = document.getElementById('modal-items-body');
       const summary = document.getElementById('modal-items-summary');
       const query = modalSearchQuery;
-      const terms = query.split(/[\s,;]+/).map(v => v.trim()).filter(Boolean);
-      const exactTerms = terms.filter(v => v.length >= 6);
-      const textTerms = terms.filter(v => v.length < 6);
       const filtered = modalItems.map((item, idx) => ({ item, idx })).filter(({ item }) => {
-        const sfc = String(item.sfc || '').toLowerCase();
         const haystack = [item.sfc, item.status, item.borrowed_by, item.pallet_id].map(v => String(v || '')).join(' ').toLowerCase();
-        if (!terms.length) return true;
-        if (exactTerms.length && exactTerms.includes(sfc)) return true;
-        return textTerms.some(term => haystack.includes(term));
+        return !query || haystack.includes(query);
       });
       if (summary) summary.textContent = query ? (filtered.length + ' dari ' + modalItems.length + ' SFC ditemukan') : (modalItems.length + ' SFC terdaftar dalam palet');
       if (!modalItems.length) {
@@ -1342,68 +1694,157 @@ const htmlPage = String.raw`<!DOCTYPE html>
       loadDashboard();
     }
 
-    function loadSearchFile(e) {
-      const file = e.target.files && e.target.files[0];
+    async function searchSFC(query) {
+      const container = document.getElementById('search-results');
+      if (query.trim().length < 2) {
+        container.innerHTML = '';
+        return;
+      }
+      const res = await fetch('/api/search/' + encodeURIComponent(query));
+      const items = await res.json();
+      container.innerHTML = items.length === 0
+        ? '<p class="text-sm text-slate-400 py-4">SFC tidak ditemukan.</p>'
+        : items.map(i =>
+          '<div class="py-3 flex items-center justify-between">' +
+            '<div>' +
+              '<span class="mono font-bold text-slate-900">' + i.sfc + '</span>' +
+              '<span class="text-xs text-slate-500 block">Lokasi: <strong class="text-blue-600">' + i.pallet_id + '</strong> • Status: ' + (i.status === 'IN_PALLET' ? 'Tersedia di Palet' : 'Dipinjam (' + i.borrowed_by + ')') + '</span>' +
+            '</div>' +
+            '<button data-pid="' + i.pallet_id + '" onclick="openPalletModal(this.dataset.pid)" class="text-xs bg-slate-100 hover:bg-slate-200 font-semibold px-3 py-1.5 rounded-lg">Buka Palet</button>' +
+          '</div>'
+        ).join('');
+    }
+
+
+    let multiResultRows = [];
+    function parseMultiSfcList(raw) {
+      return [...new Set(String(raw || '').toUpperCase().split(/[\s,;]+/).map(v => v.trim()).filter(Boolean))];
+    }
+    function updateMultiInputCount() {
+      const count = parseMultiSfcList(document.getElementById('multi-sfc-input').value).length;
+      document.getElementById('multi-input-count').textContent = count.toLocaleString('id-ID') + ' SFC unik';
+    }
+    function clearMultiSfcInput() {
+      document.getElementById('multi-sfc-input').value = '';
+      document.getElementById('multi-sfc-file').value = '';
+      updateMultiInputCount();
+    }
+    function loadMultiSfcFile(event) {
+      const file = event.target.files && event.target.files[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = event => { document.getElementById('global-search-input').value = event.target.result || ''; };
+      reader.onload = e => {
+        const input = document.getElementById('multi-sfc-input');
+        input.value = (input.value.trim() ? input.value.trim() + '\n' : '') + String(e.target.result || '');
+        updateMultiInputCount();
+        showToast(file.name + ' berhasil dimuat.');
+      };
+      reader.onerror = () => showToast('File tidak dapat dibaca.', 'error');
       reader.readAsText(file);
     }
-
-    function clearGlobalSearch() {
-      document.getElementById('global-search-input').value = '';
-      document.getElementById('global-search-file').value = '';
-      document.getElementById('search-results').innerHTML = '';
-      document.getElementById('search-summary').textContent = '';
-      document.getElementById('search-not-found').textContent = '';
+    function updateBulkOperationUI() {
+      const op = document.getElementById('multi-operation').value;
+      document.getElementById('multi-target-wrap').classList.toggle('hidden', op !== 'transfer');
+      const btn = document.getElementById('multi-run-btn');
+      btn.textContent = op === 'search' ? '🔎 Cari Semua SFC' : op === 'delete' ? '🗑️ Hapus Semua SFC Terpilih' : '↗️ Pindahkan Semua SFC';
+      btn.className = 'w-full rounded-xl text-white font-semibold py-3 shadow-sm transition ' + (op === 'delete' ? 'bg-rose-600 hover:bg-rose-700' : op === 'transfer' ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-blue-600 hover:bg-blue-700');
     }
-
-    async function searchSFC() {
-      const textarea = document.getElementById('global-search-input');
-      const button = document.getElementById('global-search-btn');
-      const container = document.getElementById('search-results');
-      const summary = document.getElementById('search-summary');
-      const missing = document.getElementById('search-not-found');
-      const sfcs = parseSfcList(textarea.value);
-      if (!sfcs.length) { showToast('Masukkan minimal satu nomor SFC.', 'error'); return; }
-      if (sfcs.length > 5000) { showToast('Maksimal 5.000 SFC per pencarian. Pecah file menjadi beberapa batch.', 'error'); return; }
-      button.disabled = true;
-      button.textContent = 'Mencari ' + sfcs.length + ' SFC...';
-      summary.textContent = 'Sedang mencari di seluruh database...';
-      container.innerHTML = '';
-      missing.textContent = '';
+    function setMultiProgress(done, total) {
+      const wrap = document.getElementById('multi-progress-wrap');
+      wrap.classList.remove('hidden');
+      const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
+      document.getElementById('multi-progress-label').textContent = done.toLocaleString('id-ID') + ' / ' + total.toLocaleString('id-ID') + ' SFC diproses';
+      document.getElementById('multi-progress-value').textContent = pct + '%';
+      document.getElementById('multi-progress-bar').style.width = pct + '%';
+    }
+    function renderMultiResults(rows, note) {
+      multiResultRows = rows || [];
+      const wrap = document.getElementById('multi-results');
+      const body = document.getElementById('multi-results-body');
+      wrap.classList.remove('hidden');
+      body.innerHTML = multiResultRows.slice(0, 300).map(row => '<tr><td class="p-3 mono font-semibold">' + escapeHtml(row.sfc || '') + '</td><td class="p-3">' + escapeHtml(row.pallet_id || row.targetPallet || '-') + '</td><td class="p-3">' + escapeHtml(row.result || (row.status === 'BORROWED' ? 'Dipinjam: ' + (row.borrowed_by || '-') : row.status === 'IN_PALLET' ? 'Di Palet' : row.status || '-')) + '</td></tr>').join('');
+      if (!multiResultRows.length) body.innerHTML = '<tr><td colspan="3" class="p-4 text-center text-slate-400">Tidak ada data hasil untuk ditampilkan.</td></tr>';
+      document.getElementById('multi-results-note').textContent = note + (multiResultRows.length > 300 ? ' Tampilan dibatasi 300 baris pertama; file CSV memuat seluruh hasil yang dikumpulkan.' : '');
+      document.getElementById('multi-export-btn').classList.toggle('hidden', !multiResultRows.length);
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+    function showMultiSummary(cards) {
+      const el = document.getElementById('multi-summary');
+      el.classList.remove('hidden');
+      el.innerHTML = cards.map(card => '<div class="rounded-xl border border-slate-200 bg-slate-50 p-3"><div class="text-[11px] text-slate-500">' + escapeHtml(card.label) + '</div><div class="text-xl font-bold text-slate-900 mt-1">' + Number(card.value || 0).toLocaleString('id-ID') + '</div></div>').join('');
+    }
+    async function runMultiSfcOperation() {
+      const sfcs = parseMultiSfcList(document.getElementById('multi-sfc-input').value);
+      const op = document.getElementById('multi-operation').value;
+      const targetPallet = document.getElementById('multi-target-pallet').value.trim().toUpperCase();
+      if (!sfcs.length) return showToast('Masukkan atau unggah daftar SFC terlebih dahulu.', 'error');
+      if (op === 'transfer' && !targetPallet) return showToast('Isi ID palet tujuan terlebih dahulu.', 'error');
+      if (op === 'delete' && !confirm('PERINGATAN: Anda akan menghapus ' + sfcs.length.toLocaleString('id-ID') + ' nomor SFC dari database. Riwayat audit akan disimpan. Lanjutkan?')) return;
+      if (op === 'delete' && prompt('Ketik HAPUS untuk mengonfirmasi penghapusan massal:') !== 'HAPUS') return showToast('Penghapusan dibatalkan.');
+      if (op === 'transfer' && !confirm('Pindahkan SFC yang memenuhi syarat ke ' + targetPallet + '? Palet tujuan memiliki kapasitas maksimum 120 unit aktif.')) return;
+      const btn = document.getElementById('multi-run-btn');
+      btn.disabled = true; btn.classList.add('opacity-60');
+      document.getElementById('multi-summary').classList.add('hidden');
+      document.getElementById('multi-results').classList.add('hidden');
+      document.getElementById('multi-progress-wrap').classList.remove('hidden');
+      const totals = { found:0, notFound:0, deleted:0, moved:0, borrowed:0, alreadyThere:0, capacitySkipped:0 };
+      const rows = [];
       try {
-        const res = await fetch('/api/search/bulk', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sfcs })
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Pencarian gagal');
-        summary.textContent = 'Diminta: ' + data.requested + ' | Ditemukan: ' + data.found + ' | Tidak ditemukan: ' + data.notFoundCount;
-        const items = data.items || [];
-        container.innerHTML = items.length ? items.map(i =>
-          '<div class="py-3 flex flex-wrap gap-3 items-center justify-between">' +
-            '<div class="min-w-0"><span class="mono font-bold text-slate-900">' + escapeSearchHtml(i.sfc) + '</span>' +
-            '<span class="text-xs text-slate-500 block">Lokasi: <strong class="text-blue-600">' + escapeSearchHtml(i.pallet_id) + '</strong> • Status: ' + (i.status === 'IN_PALLET' ? 'Tersedia di Palet' : 'Dipinjam (' + escapeSearchHtml(i.borrowed_by || '-') + ')') + '</span></div>' +
-            '<button data-pid="' + escapeSearchHtml(i.pallet_id) + '" onclick="openPalletModal(this.dataset.pid)" class="text-xs bg-slate-100 hover:bg-slate-200 font-semibold px-3 py-1.5 rounded-lg">Buka Palet</button>' +
-          '</div>'
-        ).join('') : '<p class="text-sm text-slate-400 py-4">Tidak ada SFC yang cocok.</p>';
-        if (data.notFound && data.notFound.length) {
-          missing.textContent = 'Tidak ditemukan: ' + data.notFound.join(', ');
+        const endpoint = op === 'search' ? '/api/items/bulk-search' : op === 'delete' ? '/api/items/bulk-delete' : '/api/items/bulk-transfer';
+        const chunkSize = 1000;
+        for (let i = 0; i < sfcs.length; i += chunkSize) {
+          const chunk = sfcs.slice(i, i + chunkSize);
+          const response = await fetch(endpoint, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ sfcs:chunk, targetPallet }) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'Operasi batch gagal.');
+          if (op === 'search') {
+            totals.found += data.found; totals.notFound += data.notFound;
+            data.items.forEach(item => rows.push({ sfc:item.sfc, pallet_id:item.pallet_id, status:item.status, borrowed_by:item.borrowed_by }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+          } else if (op === 'delete') {
+            totals.deleted += data.deleted; totals.notFound += data.notFound;
+            (data.deletedItems || []).forEach(item => rows.push({ sfc:item.sfc, pallet_id:item.pallet_id, result:'Berhasil dihapus' }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+          } else {
+            totals.moved += data.moved; totals.notFound += data.notFound; totals.borrowed += data.borrowed; totals.alreadyThere += data.alreadyThere; totals.capacitySkipped += data.capacitySkipped;
+            (data.movedSfcs || []).forEach(sfc => rows.push({ sfc, pallet_id:targetPallet, result:'Berhasil dipindahkan' }));
+            data.notFoundSfcs.forEach(sfc => rows.push({ sfc, result:'Tidak ditemukan' }));
+            data.borrowedSfcs.forEach(sfc => rows.push({ sfc, result:'Sedang dipinjam - tidak dipindahkan' }));
+            data.capacitySkippedSfcs.forEach(sfc => rows.push({ sfc, result:'Kapasitas palet tujuan penuh' }));
+          }
+          setMultiProgress(Math.min(i + chunk.length, sfcs.length), sfcs.length);
         }
+        if (op === 'search') {
+          const foundRows = rows.filter(r => r.pallet_id);
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Ditemukan',value:totals.found},{label:'Tidak ditemukan',value:totals.notFound},{label:'Hasil',value:rows.length}]);
+          renderMultiResults(foundRows.concat(rows.filter(r => !r.pallet_id)), 'Pencarian selesai.');
+        } else if (op === 'delete') {
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Berhasil dihapus',value:totals.deleted},{label:'Tidak ditemukan',value:totals.notFound}]);
+          renderMultiResults(rows, 'Penghapusan selesai. Data yang dihapus tercatat di audit log.');
+        } else {
+          showMultiSummary([{label:'SFC diminta',value:sfcs.length},{label:'Berhasil dipindahkan',value:totals.moved},{label:'Sedang dipinjam',value:totals.borrowed},{label:'Tidak dipindahkan',value:totals.notFound + totals.alreadyThere + totals.capacitySkipped}]);
+          renderMultiResults(rows, 'Transfer selesai ke ' + targetPallet + '. SFC yang sudah berada di palet tujuan tidak dipindahkan ulang.');
+        }
+        showToast('Operasi selesai untuk ' + sfcs.length.toLocaleString('id-ID') + ' SFC.');
+        loadDashboard();
       } catch (err) {
-        summary.textContent = '';
-        showToast('Pencarian gagal: ' + err.message, 'error');
+        showToast('Operasi terhenti: ' + err.message + '. Jalankan kembali untuk sisa data yang belum diproses.', 'error');
       } finally {
-        button.disabled = false;
-        button.textContent = 'Cari Semua SFC';
+        btn.disabled = false; btn.classList.remove('opacity-60');
       }
     }
-
-    function escapeSearchHtml(value) {
-      return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+    function exportMultiResults() {
+      if (!multiResultRows.length) return;
+      const columns = ['sfc','pallet_id','status','borrowed_by','result'];
+      const csv = [columns.join(','), ...multiResultRows.map(row => columns.map(key => '"' + String(row[key] ?? '').replace(/"/g,'""') + '"').join(','))].join('\r\n');
+      const blob = new Blob(['\uFEFF' + csv], {type:'text/csv;charset=utf-8;'});
+      const url = URL.createObjectURL(blob); const a = document.createElement('a');
+      a.href = url; a.download = 'hasil_multi_sfc_' + new Date().toISOString().slice(0,10) + '.csv'; a.click(); URL.revokeObjectURL(url);
     }
 
+    updateBulkOperationUI();
     renderBarcode('pallet-barcode-box', currentActivePalletId, 72, 2.3);
     window.addEventListener('DOMContentLoaded', loadDashboard);
   </script>
